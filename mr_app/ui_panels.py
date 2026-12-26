@@ -1,0 +1,1226 @@
+from PyQt5 import QtCore, QtGui, QtWidgets
+from .i18n import STRINGS
+
+
+BLEND_MODES = [
+    ("normal", "blend_normal", ""),
+    ("multiply", "blend_multiply", "MUL"),
+    ("screen", "blend_screen", "SCR"),
+    ("overlay", "blend_overlay", "OVR"),
+    ("add", "blend_add", "GLOW"),
+]
+
+
+def make_mr_badge_pixmap(size_px=28):
+    """Renders a crisp Photoshop-style 'MR' rounded-square icon pixmap."""
+    s2 = size_px * 2
+    img = QtGui.QImage(s2, s2, QtGui.QImage.Format_ARGB32_Premultiplied)
+    img.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(img)
+    p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+    p.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
+
+    rect = QtCore.QRectF(1.0, 1.0, s2 - 2.0, s2 - 2.0)
+    rad = rect.width() * 0.22
+    b_grad = QtGui.QLinearGradient(rect.topLeft(), rect.bottomRight())
+    b_grad.setColorAt(0.0, QtGui.QColor("#39B2FF"))
+    b_grad.setColorAt(1.0, QtGui.QColor("#1A70BE"))
+    p.setPen(QtCore.Qt.NoPen)
+    p.setBrush(QtGui.QBrush(b_grad))
+    p.drawRoundedRect(rect, rad, rad)
+
+    bw = max(2.0, s2 * 0.055)
+    inner = rect.adjusted(bw, bw, -bw, -bw)
+    irad = max(2.0, rad - bw * 0.7)
+    bg = QtGui.QLinearGradient(inner.topLeft(), inner.bottomRight())
+    bg.setColorAt(0.0, QtGui.QColor("#072544"))
+    bg.setColorAt(1.0, QtGui.QColor("#021122"))
+    p.setBrush(QtGui.QBrush(bg))
+    p.drawRoundedRect(inner, irad, irad)
+
+    f = QtGui.QFont("Segoe UI", 10)
+    f.setPixelSize(int(round(s2 * 0.46)))
+    f.setWeight(QtGui.QFont.Bold)
+    p.setFont(f)
+    p.setPen(QtGui.QColor("#35ADFF"))
+    p.drawText(inner, QtCore.Qt.AlignCenter, "MR")
+    p.end()
+
+    scaled = img.scaled(size_px, size_px, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+    return QtGui.QPixmap.fromImage(scaled)
+
+
+def make_tool_icon(tool_id, active=False):
+    pm = QtGui.QPixmap(22, 22)
+    pm.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+    fg = QtGui.QColor("#F5F8FF") if active else QtGui.QColor("#A5B0C2")
+    accent = QtGui.QColor("#5BB3FF") if active else QtGui.QColor("#6E7B91")
+    pen = QtGui.QPen(fg, 1.8, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin)
+    p.setPen(pen)
+
+    if tool_id == "pencil":
+        poly = QtGui.QPolygonF([
+            QtCore.QPointF(15.5, 3.5),
+            QtCore.QPointF(18.5, 6.5),
+            QtCore.QPointF(8.0, 17.0),
+            QtCore.QPointF(4.0, 18.0),
+            QtCore.QPointF(5.0, 14.0),
+        ])
+        p.drawPolygon(poly)
+        p.drawLine(QtCore.QPointF(13.2, 5.8), QtCore.QPointF(16.2, 8.8))
+    elif tool_id == "gpen":
+        nib = QtGui.QPolygonF([
+            QtCore.QPointF(17.5, 3.5),
+            QtCore.QPointF(18.5, 4.5),
+            QtCore.QPointF(13.5, 13.5),
+            QtCore.QPointF(4.0, 18.0),
+            QtCore.QPointF(8.5, 8.5),
+        ])
+        p.drawPolygon(nib)
+        p.drawLine(QtCore.QPointF(4.2, 17.8), QtCore.QPointF(10.5, 11.5))
+        p.setBrush(accent)
+        p.drawEllipse(QtCore.QPointF(11.0, 11.0), 1.3, 1.3)
+    elif tool_id == "eraser":
+        p.save()
+        p.translate(11, 11)
+        p.rotate(-38)
+        p.drawRoundedRect(QtCore.QRectF(-7, -4.5, 14, 9), 2.0, 2.0)
+        p.fillRect(QtCore.QRectF(-1, -4.2, 7.8, 8.4), accent)
+        p.restore()
+        p.drawLine(QtCore.QPointF(4.0, 18.2), QtCore.QPointF(18.0, 18.2))
+    elif tool_id == "fill":
+        bucket = QtGui.QPolygonF([
+            QtCore.QPointF(5.0, 10.5),
+            QtCore.QPointF(11.0, 4.5),
+            QtCore.QPointF(16.5, 10.0),
+            QtCore.QPointF(10.5, 16.0),
+        ])
+        p.drawPolygon(bucket)
+        p.setBrush(accent)
+        p.setPen(QtCore.Qt.NoPen)
+        drop = QtGui.QPainterPath()
+        drop.moveTo(17.5, 12.2)
+        drop.quadTo(20.2, 15.8, 17.5, 18.0)
+        drop.quadTo(14.8, 15.8, 17.5, 12.2)
+        p.drawPath(drop)
+    elif tool_id == "cel":
+        p.setBrush(accent)
+        p.drawEllipse(QtCore.QRectF(4.0, 4.0, 14.0, 14.0))
+        p.setBrush(QtGui.QColor("#1A1D24"))
+        p.setPen(QtCore.Qt.NoPen)
+        p.drawPie(QtCore.QRectF(4.8, 4.8, 12.4, 12.4), 90 * 16, 180 * 16)
+        p.setPen(pen)
+        p.setBrush(QtCore.Qt.NoBrush)
+        p.drawEllipse(QtCore.QRectF(4.0, 4.0, 14.0, 14.0))
+    elif tool_id == "airbrush":
+        grad = QtGui.QRadialGradient(11.0, 11.0, 8.5)
+        c1 = QtGui.QColor(fg)
+        c1.setAlpha(220)
+        c2 = QtGui.QColor(accent)
+        c2.setAlpha(0)
+        grad.setColorAt(0.0, c1)
+        grad.setColorAt(0.6, accent)
+        grad.setColorAt(1.0, c2)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QBrush(grad))
+        p.drawEllipse(QtCore.QPointF(11.0, 11.0), 8.2, 8.2)
+    elif tool_id == "blender":
+        p.setPen(QtGui.QPen(accent, 1.8))
+        p.drawEllipse(QtCore.QRectF(3.5, 6.0, 9.5, 9.5))
+        p.setPen(pen)
+        p.drawEllipse(QtCore.QRectF(9.0, 6.0, 9.5, 9.5))
+    elif tool_id == "picker":
+        p.drawLine(QtCore.QPointF(5.0, 17.0), QtCore.QPointF(12.5, 9.5))
+        p.drawLine(QtCore.QPointF(9.5, 6.5), QtCore.QPointF(15.5, 12.5))
+        p.setBrush(accent)
+        p.drawEllipse(QtCore.QPointF(15.5, 6.5), 2.8, 2.8)
+    elif tool_id == "transform":
+        p.setPen(QtGui.QPen(fg, 1.5, QtCore.Qt.DashLine))
+        p.drawRect(QtCore.QRectF(5.0, 5.0, 12.0, 12.0))
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(accent)
+        for x, y in ((4, 4), (16, 4), (4, 16), (16, 16)):
+            p.drawRect(QtCore.QRectF(x, y, 2.5, 2.5))
+    elif tool_id == "tone":
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(fg)
+        for gx, gy, gr in ((6, 6, 2.2), (12, 6, 1.8), (17, 6, 1.3), (9, 11, 2.0), (15, 11, 1.5), (6, 16, 1.7), (12, 16, 1.3)):
+            p.drawEllipse(QtCore.QPointF(gx, gy), gr, gr)
+    elif tool_id == "bubble":
+        p.setBrush(QtCore.Qt.NoBrush)
+        p.drawEllipse(QtCore.QRectF(3.5, 3.5, 15.0, 12.0))
+        p.drawLine(QtCore.QPointF(8.5, 15.2), QtCore.QPointF(6.0, 19.0))
+        p.drawLine(QtCore.QPointF(6.0, 19.0), QtCore.QPointF(11.5, 15.4))
+        p.setPen(QtGui.QPen(accent, 1.5))
+        p.drawLine(QtCore.QPointF(9.0, 7.2), QtCore.QPointF(9.0, 12.0))
+        p.drawLine(QtCore.QPointF(13.0, 7.2), QtCore.QPointF(13.0, 12.0))
+    elif tool_id == "manga_fx":
+        cx, cy = 11.0, 11.0
+        for ang_d in range(0, 360, 45):
+            import math
+            rad = math.radians(ang_d)
+            p.drawLine(
+                QtCore.QPointF(cx + math.cos(rad) * 3.8, cy + math.sin(rad) * 3.8),
+                QtCore.QPointF(cx + math.cos(rad) * 9.2, cy + math.sin(rad) * 9.2),
+            )
+
+    p.end()
+    return QtGui.QIcon(pm)
+
+
+def make_layer_thumb_pixmap(qimg):
+    pm = QtGui.QPixmap(30, 30)
+    pm.fill(QtCore.Qt.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+    c_light = QtGui.QColor("#E8ECF2")
+    c_dark = QtGui.QColor("#CBD2DE")
+    cell = 6
+    for y in range(0, 30, cell):
+        for x in range(0, 30, cell):
+            p.fillRect(x, y, cell, cell, c_light if ((x // cell + y // cell) % 2 == 0) else c_dark)
+    if qimg is not None and not qimg.isNull():
+        scaled = qimg.scaled(28, 28, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+        ox = (30 - scaled.width()) // 2
+        oy = (30 - scaled.height()) // 2
+        p.drawImage(ox, oy, scaled)
+    p.setPen(QtGui.QPen(QtGui.QColor("#434C5E"), 1))
+    p.setBrush(QtCore.Qt.NoBrush)
+    p.drawRoundedRect(0, 0, 29, 29, 3, 3)
+    p.end()
+    return pm
+
+
+class MRTopBar(QtWidgets.QFrame):
+    workspaceModeChanged = QtCore.pyqtSignal(str)  # "draw", "retouch", or "video"
+    timelapseToggled = QtCore.pyqtSignal(bool)
+    newClicked = QtCore.pyqtSignal()
+    openClicked = QtCore.pyqtSignal()
+    saveClicked = QtCore.pyqtSignal()
+    exportClicked = QtCore.pyqtSignal()
+    undoClicked = QtCore.pyqtSignal()
+    redoClicked = QtCore.pyqtSignal()
+    sizeChanged = QtCore.pyqtSignal(int)
+    opacityChanged = QtCore.pyqtSignal(int)
+    stabilizerChanged = QtCore.pyqtSignal(int)
+    mirrorToggled = QtCore.pyqtSignal(bool)
+    fitClicked = QtCore.pyqtSignal()
+    refPinToggled = QtCore.pyqtSignal(bool)
+    recoverDraftRequested = QtCore.pyqtSignal(str)  # "canvas" or "video"
+    recentFileSelected = QtCore.pyqtSignal(str)
+    pipeToRetouchClicked = QtCore.pyqtSignal()
+    pipeToVideoClicked = QtCore.pyqtSignal()
+    langToggleClicked = QtCore.pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(46)
+        self.setStyleSheet("QFrame { background-color: #191C23; border-bottom: 1px solid #0F1116; }")
+
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(10, 4, 10, 4)
+        lay.setSpacing(6)
+
+        self.brand_lbl = QtWidgets.QLabel()
+        self.brand_lbl.setFixedSize(28, 28)
+        self.brand_lbl.setPixmap(make_mr_badge_pixmap(28))
+        self.brand_lbl.setStyleSheet("border: none;")
+        lay.addWidget(self.brand_lbl)
+        lay.addSpacing(2)
+
+        # Non-intrusive 3-Mode Workspace Switch: [ Draw | Retouch | Video ]
+        self.mode_group = QtWidgets.QButtonGroup(self)
+        self.mode_group.setExclusive(True)
+        self.btn_mode_draw = self._make_seg_btn("left")
+        self.btn_mode_retouch = self._make_seg_btn("mid")
+        self.btn_mode_video = self._make_seg_btn("right")
+        self.btn_mode_draw.setChecked(True)
+        self.mode_group.addButton(self.btn_mode_draw, 0)
+        self.mode_group.addButton(self.btn_mode_retouch, 1)
+        self.mode_group.addButton(self.btn_mode_video, 2)
+        self.btn_mode_draw.clicked.connect(lambda: self._switch_mode_ui("draw"))
+        self.btn_mode_retouch.clicked.connect(lambda: self._switch_mode_ui("retouch"))
+        self.btn_mode_video.clicked.connect(lambda: self._switch_mode_ui("video"))
+
+        mode_wrap = QtWidgets.QWidget()
+        mode_wrap.setStyleSheet("border: none;")
+        mode_lay = QtWidgets.QHBoxLayout(mode_wrap)
+        mode_lay.setContentsMargins(0, 0, 0, 0)
+        mode_lay.setSpacing(0)
+        mode_lay.addWidget(self.btn_mode_draw)
+        mode_lay.addWidget(self.btn_mode_retouch)
+        mode_lay.addWidget(self.btn_mode_video)
+        lay.addWidget(mode_wrap)
+
+        # Wrap all drawing-specific toolbar controls so Video mode has a clean uncluttered header
+        self.draw_controls_wrap = QtWidgets.QWidget(self)
+        self.draw_controls_wrap.setStyleSheet("border: none;")
+        dlay = QtWidgets.QHBoxLayout(self.draw_controls_wrap)
+        dlay.setContentsMargins(2, 0, 0, 0)
+        dlay.setSpacing(6)
+
+        self.btn_new = self._make_btn(self.newClicked.emit)
+        self.btn_open = self._make_btn(self.openClicked.emit)
+        self.btn_recent = QtWidgets.QToolButton()
+        self.btn_recent.setText("▾")
+        self.btn_recent.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.btn_recent.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_recent.setStyleSheet(
+            "QToolButton { background-color: #232730; color: #C5D0E2; border: 1px solid #303643; "
+            "border-radius: 4px; padding: 4px 4px; font-size: 10px; }"
+            "QToolButton:hover { background-color: #2E3442; color: #FFFFFF; }"
+            "QToolButton::menu-indicator { image: none; width: 0px; }"
+        )
+        self.recent_menu = QtWidgets.QMenu(self)
+        self.btn_recent.setMenu(self.recent_menu)
+
+        self.btn_save = self._make_btn(self.saveClicked.emit)
+        self.btn_export = self._make_btn(self.exportClicked.emit, primary=True)
+        for b in (self.btn_new, self.btn_open, self.btn_recent, self.btn_save, self.btn_export):
+            dlay.addWidget(b)
+
+        dlay.addWidget(self._make_vsep())
+
+        self.btn_undo = self._make_btn(self.undoClicked.emit)
+        self.btn_redo = self._make_btn(self.redoClicked.emit)
+        dlay.addWidget(self.btn_undo)
+        dlay.addWidget(self.btn_redo)
+
+        dlay.addWidget(self._make_vsep())
+
+        self.lbl_size_title = QtWidgets.QLabel("Size")
+        self.lbl_size_title.setStyleSheet("color: #9AA5B8; font-size: 11px; border: none;")
+        self.slider_size = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.slider_size.setRange(1, 100)
+        self.slider_size.setValue(10)
+        self.slider_size.setFixedWidth(90)
+        self.lbl_size_val = QtWidgets.QLabel("10 px")
+        self.lbl_size_val.setFixedWidth(38)
+        self.lbl_size_val.setStyleSheet("color: #E5ECF6; font-size: 11px; border: none;")
+        self.slider_size.valueChanged.connect(self._on_size_slider)
+        dlay.addWidget(self.lbl_size_title)
+        dlay.addWidget(self.slider_size)
+        dlay.addWidget(self.lbl_size_val)
+
+        self.lbl_op_title = QtWidgets.QLabel("Opacity")
+        self.lbl_op_title.setStyleSheet("color: #9AA5B8; font-size: 11px; border: none;")
+        self.slider_op = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.slider_op.setRange(1, 100)
+        self.slider_op.setValue(100)
+        self.slider_op.setFixedWidth(74)
+        self.lbl_op_val = QtWidgets.QLabel("100%")
+        self.lbl_op_val.setFixedWidth(36)
+        self.lbl_op_val.setStyleSheet("color: #E5ECF6; font-size: 11px; border: none;")
+        self.slider_op.valueChanged.connect(self._on_op_slider)
+        dlay.addWidget(self.lbl_op_title)
+        dlay.addWidget(self.slider_op)
+        dlay.addWidget(self.lbl_op_val)
+
+        dlay.addWidget(self._make_vsep())
+
+        self.lbl_stab = QtWidgets.QLabel("Stabilizer")
+        self.lbl_stab.setStyleSheet("color: #9AA5B8; font-size: 11px; border: none;")
+        dlay.addWidget(self.lbl_stab)
+
+        self.stab_group = QtWidgets.QButtonGroup(self)
+        self.stab_group.setExclusive(True)
+        self.btn_stab_off = self._make_seg_btn("left")
+        self.btn_stab_smooth = self._make_seg_btn("mid")
+        self.btn_stab_max = self._make_seg_btn("right")
+        self.btn_stab_smooth.setChecked(True)
+        self.stab_group.addButton(self.btn_stab_off, 0)
+        self.stab_group.addButton(self.btn_stab_smooth, 2)
+        self.stab_group.addButton(self.btn_stab_max, 3)
+        self.stab_group.buttonClicked[int].connect(self.stabilizerChanged.emit)
+
+        seg_wrap = QtWidgets.QWidget()
+        seg_wrap.setStyleSheet("border: none;")
+        seg_lay = QtWidgets.QHBoxLayout(seg_wrap)
+        seg_lay.setContentsMargins(0, 0, 0, 0)
+        seg_lay.setSpacing(0)
+        seg_lay.addWidget(self.btn_stab_off)
+        seg_lay.addWidget(self.btn_stab_smooth)
+        seg_lay.addWidget(self.btn_stab_max)
+        dlay.addWidget(seg_wrap)
+
+        self.btn_mirror = QtWidgets.QPushButton()
+        self.btn_mirror.setCheckable(True)
+        self.btn_mirror.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_mirror.setStyleSheet(self._btn_css(False))
+        self.btn_mirror.toggled.connect(self.mirrorToggled.emit)
+        dlay.addWidget(self.btn_mirror)
+
+        self.btn_fit = self._make_btn(self.fitClicked.emit)
+        dlay.addWidget(self.btn_fit)
+
+        self.btn_ref_pin = QtWidgets.QPushButton()
+        self.btn_ref_pin.setCheckable(True)
+        self.btn_ref_pin.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_ref_pin.setStyleSheet(self._btn_css(False))
+        self.btn_ref_pin.toggled.connect(self.refPinToggled.emit)
+        dlay.addWidget(self.btn_ref_pin)
+
+        self.btn_rec = QtWidgets.QPushButton("● Rec")
+        self.btn_rec.setCheckable(True)
+        self.btn_rec.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_rec.setStyleSheet(
+            "QPushButton { background-color: #232730; color: #B8C2D4; border: 1px solid #303643; "
+            "border-radius: 5px; padding: 4px 8px; font-size: 10px; }"
+            "QPushButton:hover { background-color: #2E3442; color: #FFFFFF; }"
+            "QPushButton:checked { background-color: #6B232B; color: #FFE8EC; border-color: #D94E5D; font-weight: bold; }"
+        )
+        self.btn_rec.toggled.connect(self._on_rec_toggled)
+        dlay.addWidget(self.btn_rec)
+
+        dlay.addWidget(self._make_vsep())
+
+        self.btn_pipe_retouch = QtWidgets.QPushButton()
+        self.btn_pipe_retouch.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_pipe_retouch.setStyleSheet(
+            "QPushButton { background-color: #1B3B3A; color: #D8FAF5; border: 1px solid #3A8A82; "
+            "border-radius: 5px; padding: 4px 7px; font-size: 10px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #255452; color: #FFFFFF; }"
+        )
+        self.btn_pipe_retouch.clicked.connect(self.pipeToRetouchClicked.emit)
+        dlay.addWidget(self.btn_pipe_retouch)
+
+        self.btn_pipe_video = QtWidgets.QPushButton()
+        self.btn_pipe_video.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_pipe_video.setStyleSheet(
+            "QPushButton { background-color: #2D2246; color: #EFE6FF; border: 1px solid #6E52AD; "
+            "border-radius: 5px; padding: 4px 7px; font-size: 10px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #3E2F61; color: #FFFFFF; }"
+        )
+        self.btn_pipe_video.clicked.connect(self.pipeToVideoClicked.emit)
+        dlay.addWidget(self.btn_pipe_video)
+
+        lay.addWidget(self.draw_controls_wrap)
+        lay.addStretch(1)
+
+        self.btn_lang = QtWidgets.QPushButton("EN | 中文")
+        self.btn_lang.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_lang.setStyleSheet(
+            "QPushButton { background-color: #252E3D; color: #DCE7F7; "
+            "border: 1px solid #3F526D; border-radius: 5px; padding: 4px 10px; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #314057; border-color: #5DA2EE; }"
+        )
+        self.btn_lang.clicked.connect(self.langToggleClicked.emit)
+        lay.addWidget(self.btn_lang)
+
+    def _btn_css(self, primary=False):
+        if primary:
+            return (
+                "QPushButton { background-color: #1F578F; color: #F5F8FF; "
+                "border: 1px solid #3994E6; border-radius: 5px; padding: 4px 10px; font-size: 11px; font-weight: bold; }"
+                "QPushButton:hover { background-color: #286BB0; }"
+            )
+        return (
+            "QPushButton { background-color: #232730; color: #D4DBE7; "
+            "border: 1px solid #303643; border-radius: 5px; padding: 4px 9px; font-size: 11px; }"
+            "QPushButton:hover { background-color: #2E3442; border-color: #495468; color: #FFFFFF; }"
+            "QPushButton:checked { background-color: #2B4C73; border-color: #4FA3F7; color: #FFFFFF; }"
+        )
+
+    def _make_btn(self, cb, primary=False):
+        b = QtWidgets.QPushButton()
+        b.setCursor(QtCore.Qt.PointingHandCursor)
+        b.setStyleSheet(self._btn_css(primary))
+        b.clicked.connect(lambda _=False: cb())
+        return b
+
+    def _make_vsep(self):
+        line = QtWidgets.QFrame()
+        line.setFrameShape(QtWidgets.QFrame.VLine)
+        line.setStyleSheet("background-color: #2A303C; border: none; max-width: 1px;")
+        line.setFixedHeight(20)
+        return line
+
+    def _make_seg_btn(self, pos):
+        radius = {
+            "left": "border-top-left-radius: 4px; border-bottom-left-radius: 4px;",
+            "mid": "border-radius: 0px;",
+            "right": "border-top-right-radius: 4px; border-bottom-right-radius: 4px;",
+        }[pos]
+        b = QtWidgets.QPushButton()
+        b.setCheckable(True)
+        b.setCursor(QtCore.Qt.PointingHandCursor)
+        b.setStyleSheet(
+            f"QPushButton {{ background-color: #232730; color: #9DA7B8; border: 1px solid #313744; "
+            f"padding: 4px 8px; font-size: 11px; {radius} }}"
+            f"QPushButton:checked {{ background-color: #285282; color: #FFFFFF; border-color: #4BA0F2; }}"
+            f"QPushButton:hover:!checked {{ background-color: #2C313D; color: #DCE3EE; }}"
+        )
+        return b
+
+    @staticmethod
+    def slider_to_px(val):
+        if val <= 40:
+            return max(1, val)
+        return int(round(40 + ((val - 40) / 60.0) ** 1.7 * 260))
+
+    @staticmethod
+    def px_to_slider(px):
+        px = max(1, min(300, int(round(px))))
+        if px <= 40:
+            return px
+        return min(100, int(round(40 + ((px - 40) / 260.0) ** (1.0 / 1.7) * 60)))
+
+    def _on_size_slider(self, val):
+        px = self.slider_to_px(val)
+        self.lbl_size_val.setText(f"{px} px")
+        self.sizeChanged.emit(px)
+
+    def _on_op_slider(self, val):
+        self.lbl_op_val.setText(f"{val}%")
+        self.opacityChanged.emit(val)
+
+    def set_brush_values_silent(self, px, opacity_pct):
+        self.slider_size.blockSignals(True)
+        self.slider_size.setValue(self.px_to_slider(px))
+        self.lbl_size_val.setText(f"{int(round(px))} px")
+        self.slider_size.blockSignals(False)
+
+        pct = max(1, min(100, int(round(opacity_pct))))
+        self.slider_op.blockSignals(True)
+        self.slider_op.setValue(pct)
+        self.lbl_op_val.setText(f"{pct}%")
+        self.slider_op.blockSignals(False)
+
+    def _switch_mode_ui(self, mode):
+        is_draw = mode == "draw"
+        self.btn_mode_draw.setChecked(mode == "draw")
+        self.btn_mode_retouch.setChecked(mode == "retouch")
+        self.btn_mode_video.setChecked(mode == "video")
+        self.draw_controls_wrap.setVisible(is_draw)
+        self.workspaceModeChanged.emit(mode)
+
+    def _on_rec_toggled(self, checked):
+        lang = getattr(self, "_lang", "zh")
+        s = STRINGS[lang]
+        self.btn_rec.setText(s["rec_on"] if checked else s["rec_off"])
+        self.timelapseToggled.emit(checked)
+
+    def retranslate(self, lang):
+        self._lang = lang
+        s = STRINGS[lang]
+        self.brand_lbl.setToolTip(s["app_title"])
+        self.btn_mode_draw.setText(s["mode_draw"])
+        self.btn_mode_draw.setToolTip(s["mode_draw_tip"])
+        self.btn_mode_retouch.setText(s["mode_retouch"])
+        self.btn_mode_retouch.setToolTip(s["mode_retouch_tip"])
+        self.btn_mode_video.setText(s["mode_video"])
+        self.btn_mode_video.setToolTip(s["mode_video_tip"])
+        self.btn_rec.setText(s["rec_on"] if self.btn_rec.isChecked() else s["rec_off"])
+        self.btn_rec.setToolTip(s["rec_tip"])
+        self.btn_new.setText(s["new"])
+        self.btn_new.setToolTip(s["new_tip"])
+        self.btn_open.setText(s["open"])
+        self.btn_open.setToolTip(s["open_tip"])
+        self.btn_save.setText(s["save"])
+        self.btn_save.setToolTip(s["save_tip"])
+        self.btn_export.setText(s["export"])
+        self.btn_export.setToolTip(s["export_tip"])
+        self.btn_undo.setText(f"↶ {s['undo']}")
+        self.btn_redo.setText(f"↷ {s['redo']}")
+        self.lbl_size_title.setText(s["size"])
+        self.lbl_op_title.setText(s["opacity"])
+        self.lbl_stab.setText(s["stabilizer"])
+        self.btn_stab_off.setText(s["stab_off"])
+        self.btn_stab_smooth.setText(s["stab_smooth"])
+        self.btn_stab_max.setText(s["stab_max"])
+        self.btn_mirror.setText(f"⇄ {s['mirror']}")
+        self.btn_mirror.setToolTip(s["mirror_tip"])
+        self.btn_fit.setText(s["fit"])
+        self.btn_fit.setToolTip(s["fit_tip"])
+        self.btn_ref_pin.setText(s["ref_pin"])
+        self.btn_ref_pin.setToolTip(s["ref_pin_tip"])
+        self.btn_recent.setToolTip(s["recent_tip"])
+        self.btn_pipe_retouch.setText(s["pipe_to_retouch"])
+        self.btn_pipe_retouch.setToolTip(s["pipe_to_retouch_tip"])
+        self.btn_pipe_video.setText(s["pipe_to_video"])
+        self.btn_pipe_video.setToolTip(s["pipe_to_video_tip"])
+        self.btn_lang.setText(s["lang_btn"])
+        self.btn_lang.setToolTip(s["lang_tip"])
+
+
+class MRToolRail(QtWidgets.QFrame):
+    toolSelected = QtCore.pyqtSignal(str)
+    mangaFXClicked = QtCore.pyqtSignal()
+    resetInkClicked = QtCore.pyqtSignal()
+    swapColorClicked = QtCore.pyqtSignal()
+
+    TOOL_SPECS = [
+        ("ink", "pencil", "tool_pencil", "tool_pencil_tip"),
+        ("ink", "gpen", "tool_gpen", "tool_gpen_tip"),
+        ("ink", "eraser", "tool_eraser", "tool_eraser_tip"),
+        ("render", "fill", "tool_fill", "tool_fill_tip"),
+        ("render", "cel", "tool_cel", "tool_cel_tip"),
+        ("render", "airbrush", "tool_airbrush", "tool_airbrush_tip"),
+        ("render", "blender", "tool_blender", "tool_blender_tip"),
+        ("render", "picker", "tool_picker", "tool_picker_tip"),
+        ("render", "transform", "tool_transform", "tool_transform_tip"),
+        ("manga", "tone", "tool_tone", "tool_tone_tip"),
+        ("manga", "bubble", "tool_bubble", "tool_bubble_tip"),
+    ]
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedWidth(88)
+        self.setStyleSheet("QFrame { background-color: #191C23; border-right: 1px solid #0F1116; }")
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(6, 8, 6, 8)
+        lay.setSpacing(4)
+
+        self.lbl_sec_ink = self._make_sec_label("INKING")
+        lay.addWidget(self.lbl_sec_ink)
+
+        self.buttons = {}
+        self._active_tool = "gpen"
+        self._lasso_fill_mode = False
+        self._lang = "en"
+
+        added_render_hdr = False
+        added_manga_hdr = False
+        for sec, tid, _, _ in self.TOOL_SPECS:
+            if sec == "render" and not added_render_hdr:
+                lay.addSpacing(4)
+                self.lbl_sec_render = self._make_sec_label("RENDER")
+                lay.addWidget(self.lbl_sec_render)
+                added_render_hdr = True
+            elif sec == "manga" and not added_manga_hdr:
+                lay.addSpacing(4)
+                self.lbl_sec_manga = self._make_sec_label("MANGA")
+                lay.addWidget(self.lbl_sec_manga)
+                added_manga_hdr = True
+
+            btn = QtWidgets.QToolButton(self)
+            btn.setToolButtonStyle(QtCore.Qt.ToolButtonTextUnderIcon)
+            btn.setIconSize(QtCore.QSize(20, 20))
+            btn.setFixedSize(75, 42)
+            btn.setCursor(QtCore.Qt.PointingHandCursor)
+            btn.clicked.connect(lambda _=False, t=tid: self.toolSelected.emit(t))
+            self.buttons[tid] = btn
+            lay.addWidget(btn)
+
+        # Action button for Manga Focus/Speed Lines & Panel Frames Generator
+        self.btn_manga_fx = QtWidgets.QToolButton(self)
+        self.btn_manga_fx.setToolButtonStyle(QtCore.Qt.ToolButtonTextUnderIcon)
+        self.btn_manga_fx.setIcon(make_tool_icon("manga_fx", active=False))
+        self.btn_manga_fx.setIconSize(QtCore.QSize(20, 20))
+        self.btn_manga_fx.setFixedSize(75, 42)
+        self.btn_manga_fx.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_manga_fx.setStyleSheet(
+            "QToolButton { background-color: #222536; color: #C5D2EC; "
+            "border: 1px solid #353F5B; border-radius: 6px; font-size: 10px; padding-top: 2px; }"
+            "QToolButton:hover { background-color: #2E3550; color: #FFFFFF; border-color: #5C7AE0; }"
+        )
+        self.btn_manga_fx.clicked.connect(self.mangaFXClicked.emit)
+        lay.addWidget(self.btn_manga_fx)
+
+        lay.addStretch(1)
+
+        swatch_box = QtWidgets.QFrame(self)
+        swatch_box.setStyleSheet(
+            "QFrame { background-color: #21252E; border: 1px solid #2E3442; border-radius: 6px; }"
+        )
+        sw_lay = QtWidgets.QVBoxLayout(swatch_box)
+        sw_lay.setContentsMargins(5, 5, 5, 5)
+        sw_lay.setSpacing(4)
+
+        chips_row = QtWidgets.QHBoxLayout()
+        chips_row.setSpacing(4)
+        self.fg_chip = QtWidgets.QFrame()
+        self.fg_chip.setFixedSize(30, 20)
+        self.bg_chip = QtWidgets.QFrame()
+        self.bg_chip.setFixedSize(30, 20)
+        self.set_swatch_colors(QtGui.QColor("#141518"), QtGui.QColor("#FFFFFF"))
+        chips_row.addWidget(self.fg_chip)
+        chips_row.addWidget(self.bg_chip)
+        sw_lay.addLayout(chips_row)
+
+        self.btn_reset_ink = QtWidgets.QPushButton("Ink B/W")
+        self.btn_reset_ink.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_reset_ink.setStyleSheet(
+            "QPushButton { background-color: #2A2F3B; color: #CFD7E6; border: none; "
+            "border-radius: 3px; padding: 2px; font-size: 10px; }"
+            "QPushButton:hover { background-color: #384152; color: #FFFFFF; }"
+        )
+        self.btn_reset_ink.clicked.connect(self.resetInkClicked.emit)
+        sw_lay.addWidget(self.btn_reset_ink)
+
+        self.btn_swap = QtWidgets.QPushButton("Swap")
+        self.btn_swap.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_swap.setStyleSheet(
+            "QPushButton { background-color: #2A2F3B; color: #CFD7E6; border: none; "
+            "border-radius: 3px; padding: 2px; font-size: 10px; }"
+            "QPushButton:hover { background-color: #384152; color: #FFFFFF; }"
+        )
+        self.btn_swap.clicked.connect(self.swapColorClicked.emit)
+        sw_lay.addWidget(self.btn_swap)
+
+        lay.addWidget(swatch_box)
+        self.set_active_tool("gpen")
+
+    def _make_sec_label(self, txt):
+        lbl = QtWidgets.QLabel(txt)
+        lbl.setAlignment(QtCore.Qt.AlignCenter)
+        lbl.setStyleSheet(
+            "color: #6F7C91; font-size: 9px; font-weight: bold; "
+            "letter-spacing: 0.8px; padding: 2px 0px; border: none;"
+        )
+        return lbl
+
+    def set_swatch_colors(self, fg_qcolor, bg_qcolor):
+        self.fg_chip.setStyleSheet(
+            f"background-color: {fg_qcolor.name()}; border: 1px solid #8A96AA; border-radius: 3px;"
+        )
+        self.bg_chip.setStyleSheet(
+            f"background-color: {bg_qcolor.name()}; border: 1px solid #4A5262; border-radius: 3px;"
+        )
+
+    def set_active_tool(self, tool_id, lasso_fill=False):
+        self._active_tool = tool_id
+        self._lasso_fill_mode = lasso_fill
+        for tid, btn in self.buttons.items():
+            is_act = tid == tool_id
+            btn.setIcon(make_tool_icon(tid, active=is_act))
+            if is_act:
+                btn.setStyleSheet(
+                    "QToolButton { background-color: #213D61; color: #F5F8FF; "
+                    "border: 1px solid #4BA3F7; border-left: 3px solid #67BAFF; "
+                    "border-radius: 6px; font-size: 10px; font-weight: bold; padding-top: 3px; }"
+                )
+            else:
+                btn.setStyleSheet(
+                    "QToolButton { background-color: #20242D; color: #A6B0C2; "
+                    "border: 1px solid #282D38; border-radius: 6px; font-size: 10px; padding-top: 3px; }"
+                    "QToolButton:hover { background-color: #292F3B; color: #E2E8F4; border-color: #3C4658; }"
+                )
+        self._update_fill_label()
+
+    def _update_fill_label(self):
+        s = STRINGS[self._lang]
+        if "fill" in self.buttons:
+            key = "tool_lasso_fill" if self._lasso_fill_mode else "tool_fill"
+            self.buttons["fill"].setText(s[key])
+
+    def retranslate(self, lang):
+        self._lang = lang
+        s = STRINGS[lang]
+        self.lbl_sec_ink.setText(s["sec_ink"])
+        self.lbl_sec_render.setText(s["sec_render"])
+        self.lbl_sec_manga.setText(s["sec_manga"])
+        for _, tid, label_key, tip_key in self.TOOL_SPECS:
+            self.buttons[tid].setText(s[label_key])
+            self.buttons[tid].setToolTip(s[tip_key])
+        self._update_fill_label()
+        self.btn_manga_fx.setText(s["tool_manga_fx"])
+        self.btn_manga_fx.setToolTip(s["tool_manga_fx_tip"])
+        self.btn_reset_ink.setText(s["reset_ink"])
+        self.btn_swap.setText(s["swap_color"])
+
+
+class MRLayerControl(QtWidgets.QFrame):
+    addLayerRequested = QtCore.pyqtSignal(str)
+    extractLineartClicked = QtCore.pyqtSignal()
+    duplicateClicked = QtCore.pyqtSignal()
+    renameClicked = QtCore.pyqtSignal()
+    deleteClicked = QtCore.pyqtSignal()
+    soloToggled = QtCore.pyqtSignal(bool)
+    selectDisplayRow = QtCore.pyqtSignal(int)
+    toggleVisDisplayRow = QtCore.pyqtSignal(int)
+    blendModeChanged = QtCore.pyqtSignal(str)
+    alphaLockToggled = QtCore.pyqtSignal(bool)
+    clipAlphaToggled = QtCore.pyqtSignal(bool)
+    layerOpacityChanged = QtCore.pyqtSignal(int)
+    moveLayer = QtCore.pyqtSignal(int)
+    mergeDownClicked = QtCore.pyqtSignal()
+    combineVisibleClicked = QtCore.pyqtSignal()
+    flattenAllClicked = QtCore.pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._lang = "en"
+        self._updating = False
+        self.setStyleSheet(
+            "QFrame#MRLayerControl { background-color: #1A1D24; border-left: 1px solid #101217; border-top: 1px solid #101217; }"
+        )
+        self.setObjectName("MRLayerControl")
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(9, 8, 9, 8)
+        lay.setSpacing(6)
+
+        # 1. Header + Solo ("Draw Separately") pill
+        hdr_row = QtWidgets.QHBoxLayout()
+        hdr_row.setSpacing(4)
+        self.hdr_lbl = QtWidgets.QLabel("LAYER CONTROL")
+        self.hdr_lbl.setStyleSheet(
+            "color: #8CA0BE; font-size: 10px; font-weight: bold; letter-spacing: 0.6px; border: none;"
+        )
+        hdr_row.addWidget(self.hdr_lbl, 1)
+
+        self.btn_solo = QtWidgets.QPushButton("Solo View")
+        self.btn_solo.setCheckable(True)
+        self.btn_solo.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_solo.setStyleSheet(
+            "QPushButton { background-color: #242934; color: #BAC5D8; border: 1px solid #374050; "
+            "border-radius: 4px; padding: 3px 8px; font-size: 10px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #2F3747; color: #FFFFFF; }"
+            "QPushButton:checked { background-color: #8A5A24; color: #FFF8EC; border: 1px solid #E2A24F; }"
+        )
+        self.btn_solo.toggled.connect(self._on_solo_toggled)
+        hdr_row.addWidget(self.btn_solo)
+        lay.addLayout(hdr_row)
+
+        # 2. Prominent + Add Layer |▾ / Copy / Rename / Delete row
+        crud_row = QtWidgets.QHBoxLayout()
+        crud_row.setSpacing(3)
+
+        add_wrap = QtWidgets.QHBoxLayout()
+        add_wrap.setSpacing(1)
+        self.btn_add = QtWidgets.QPushButton("+ Add Layer")
+        self.btn_add.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_add.setStyleSheet(
+            "QPushButton { background-color: #20568F; color: #F5F8FF; border: 1px solid #4592E0; "
+            "border-top-left-radius: 5px; border-bottom-left-radius: 5px; "
+            "padding: 5px 8px; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #2A6AB0; }"
+        )
+        self.btn_add.clicked.connect(lambda: self.addLayerRequested.emit("normal"))
+
+        self.btn_add_menu = QtWidgets.QToolButton()
+        self.btn_add_menu.setText("▾")
+        self.btn_add_menu.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.btn_add_menu.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_add_menu.setStyleSheet(
+            "QToolButton { background-color: #1B4A7C; color: #E8F0FC; border: 1px solid #4592E0; "
+            "border-top-right-radius: 5px; border-bottom-right-radius: 5px; padding: 4px 4px; font-size: 10px; }"
+            "QToolButton:hover { background-color: #2A6AB0; }"
+            "QToolButton::menu-indicator { image: none; width: 0px; }"
+        )
+        self.add_menu = QtWidgets.QMenu(self)
+        self.act_add_normal = self.add_menu.addAction("Normal", lambda: self.addLayerRequested.emit("normal"))
+        self.act_add_ink = self.add_menu.addAction("Lineart", lambda: self.addLayerRequested.emit("ink"))
+        self.act_add_base = self.add_menu.addAction("Base Color", lambda: self.addLayerRequested.emit("base"))
+        self.act_add_shadow = self.add_menu.addAction("Shadow", lambda: self.addLayerRequested.emit("shadow"))
+        self.act_add_glow = self.add_menu.addAction("Glow", lambda: self.addLayerRequested.emit("glow"))
+        self.add_menu.addSeparator()
+        self.act_extract_ink = self.add_menu.addAction("Extract Lineart", self.extractLineartClicked.emit)
+        self.btn_add_menu.setMenu(self.add_menu)
+
+        add_wrap.addWidget(self.btn_add)
+        add_wrap.addWidget(self.btn_add_menu)
+        crud_row.addLayout(add_wrap, 1)
+
+        self.btn_dup = self._make_small_btn(self.duplicateClicked.emit)
+        self.btn_ren = self._make_small_btn(self.renameClicked.emit)
+        self.btn_del = self._make_small_btn(self.deleteClicked.emit, danger=True)
+        crud_row.addWidget(self.btn_dup)
+        crud_row.addWidget(self.btn_ren)
+        crud_row.addWidget(self.btn_del)
+        lay.addLayout(crud_row)
+
+        # 3. Scrollable Visual Layer Cards List
+        self.list_widget = QtWidgets.QListWidget()
+        self.list_widget.setStyleSheet(
+            "QListWidget { background-color: #13161C; border: 1px solid #282E3A; "
+            "border-radius: 6px; padding: 3px; outline: none; }"
+            "QListWidget::item { background-color: #1B1F27; border: 1px solid #242934; "
+            "border-radius: 5px; margin-bottom: 3px; padding: 0px; }"
+            "QListWidget::item:hover { background-color: #222733; }"
+            "QListWidget::item:selected { background-color: #223B5B; border: 1px solid #4CA3F5; }"
+        )
+        self.list_widget.currentRowChanged.connect(self._on_row_selected)
+        self.list_widget.itemDoubleClicked.connect(lambda _: self.renameClicked.emit())
+        lay.addWidget(self.list_widget, 1)
+
+        # 4. Blend mode + Lock α + Clip α + Up/Down row
+        ctrl_row = QtWidgets.QHBoxLayout()
+        ctrl_row.setSpacing(4)
+        self.cmb_blend = QtWidgets.QComboBox()
+        for mode_id, key, _ in BLEND_MODES:
+            self.cmb_blend.addItem(STRINGS["en"][key], mode_id)
+        self.cmb_blend.currentIndexChanged.connect(self._on_blend_changed)
+        ctrl_row.addWidget(self.cmb_blend, 1)
+
+        self.btn_alpha_lock = self._make_pill_toggle(self.alphaLockToggled)
+        self.btn_clip_alpha = self._make_pill_toggle(self.clipAlphaToggled)
+        self.btn_up = self._make_small_btn(lambda: self.moveLayer.emit(1))
+        self.btn_down = self._make_small_btn(lambda: self.moveLayer.emit(-1))
+        ctrl_row.addWidget(self.btn_alpha_lock)
+        ctrl_row.addWidget(self.btn_clip_alpha)
+        ctrl_row.addWidget(self.btn_up)
+        ctrl_row.addWidget(self.btn_down)
+        lay.addLayout(ctrl_row)
+
+        op_row = QtWidgets.QHBoxLayout()
+        op_row.setSpacing(6)
+        self.lbl_layer_op = QtWidgets.QLabel("Opacity")
+        self.lbl_layer_op.setStyleSheet("color: #96A1B3; font-size: 10px; border: none;")
+        self.slider_layer_op = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.slider_layer_op.setRange(0, 100)
+        self.slider_layer_op.setValue(100)
+        self.lbl_layer_op_val = QtWidgets.QLabel("100%")
+        self.lbl_layer_op_val.setFixedWidth(34)
+        self.lbl_layer_op_val.setStyleSheet("color: #DCE3F0; font-size: 10px; border: none;")
+        self.slider_layer_op.valueChanged.connect(self._on_layer_op_changed)
+        op_row.addWidget(self.lbl_layer_op)
+        op_row.addWidget(self.slider_layer_op, 1)
+        op_row.addWidget(self.lbl_layer_op_val)
+        lay.addLayout(op_row)
+
+        # 5. Dedicated "Combine Separate Layers to Picture" Box
+        combine_box = QtWidgets.QFrame(self)
+        combine_box.setStyleSheet(
+            "QFrame { background-color: #1F242E; border: 1px solid #303949; border-radius: 6px; }"
+        )
+        c_lay = QtWidgets.QVBoxLayout(combine_box)
+        c_lay.setContentsMargins(6, 5, 6, 6)
+        c_lay.setSpacing(4)
+
+        self.lbl_combine = QtWidgets.QLabel("COMBINE SEPARATE LAYERS TO PICTURE")
+        self.lbl_combine.setStyleSheet(
+            "color: #8CA3C4; font-size: 9px; font-weight: bold; letter-spacing: 0.5px; border: none;"
+        )
+        c_lay.addWidget(self.lbl_combine)
+
+        c_btns = QtWidgets.QHBoxLayout()
+        c_btns.setSpacing(4)
+        self.btn_merge_down = self._make_small_btn(self.mergeDownClicked.emit)
+        self.btn_combine_vis = QtWidgets.QPushButton("Combine Visible")
+        self.btn_combine_vis.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_combine_vis.setStyleSheet(
+            "QPushButton { background-color: #245C56; color: #EEFCF9; border: 1px solid #44968C; "
+            "border-radius: 4px; padding: 5px 8px; font-size: 10px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #2F756E; color: #FFFFFF; }"
+        )
+        self.btn_combine_vis.clicked.connect(self.combineVisibleClicked.emit)
+        self.btn_flatten = self._make_small_btn(self.flattenAllClicked.emit)
+        c_btns.addWidget(self.btn_merge_down)
+        c_btns.addWidget(self.btn_combine_vis, 1)
+        c_btns.addWidget(self.btn_flatten)
+        c_lay.addLayout(c_btns)
+        lay.addWidget(combine_box)
+
+    def _make_pill_toggle(self, sig):
+        b = QtWidgets.QPushButton()
+        b.setCheckable(True)
+        b.setCursor(QtCore.Qt.PointingHandCursor)
+        b.setStyleSheet(
+            "QPushButton { background-color: #242832; color: #9DA7B8; border: 1px solid #333A46; "
+            "border-radius: 4px; padding: 3px 5px; font-size: 10px; }"
+            "QPushButton:checked { background-color: #275180; color: #FFFFFF; border-color: #4EA1F5; }"
+        )
+        b.toggled.connect(sig.emit)
+        return b
+
+    def _make_small_btn(self, cb, danger=False):
+        b = QtWidgets.QPushButton()
+        b.setCursor(QtCore.Qt.PointingHandCursor)
+        if danger:
+            b.setStyleSheet(
+                "QPushButton { background-color: #362226; color: #F2C6CC; border: 1px solid #5C333A; "
+                "border-radius: 4px; padding: 4px 7px; font-size: 10px; font-weight: bold; }"
+                "QPushButton:hover { background-color: #7A2E37; color: #FFFFFF; border-color: #B84B58; }"
+            )
+        else:
+            b.setStyleSheet(
+                "QPushButton { background-color: #242832; color: #CED6E4; border: 1px solid #323946; "
+                "border-radius: 4px; padding: 4px 7px; font-size: 10px; }"
+                "QPushButton:hover { background-color: #323A4A; color: #FFFFFF; }"
+            )
+        b.clicked.connect(lambda _=False: cb())
+        return b
+
+    def _on_solo_toggled(self, checked):
+        s = STRINGS[self._lang]
+        self.btn_solo.setText(s["solo_on"] if checked else s["solo_off"])
+        if not self._updating:
+            self.soloToggled.emit(checked)
+
+    def _on_blend_changed(self, idx):
+        if not self._updating and idx >= 0:
+            mode_id = self.cmb_blend.itemData(idx)
+            if mode_id:
+                self.blendModeChanged.emit(str(mode_id))
+
+    def _on_layer_op_changed(self, val):
+        self.lbl_layer_op_val.setText(f"{val}%")
+        if not self._updating:
+            self.layerOpacityChanged.emit(val)
+
+    def _on_row_selected(self, row):
+        if not self._updating and row >= 0:
+            self.selectDisplayRow.emit(row)
+
+    def populate_from_document(self, doc):
+        if doc is None:
+            self.list_widget.clear()
+            return
+        self._updating = True
+        try:
+            s = STRINGS[self._lang]
+            self.btn_solo.setChecked(doc.solo_active)
+            self.btn_solo.setText(s["solo_on"] if doc.solo_active else s["solo_off"])
+
+            self.list_widget.clear()
+            badge_map = {m: b for m, _, b in BLEND_MODES}
+            # Display top -> bottom (reverse of doc.layers)
+            display_layers = list(reversed(doc.layers))
+            active_display_row = len(doc.layers) - 1 - doc.active_index
+
+            for row_idx, lyr in enumerate(display_layers):
+                item = QtWidgets.QListWidgetItem(self.list_widget)
+                item.setSizeHint(QtCore.QSize(230, 38))
+
+                row_w = QtWidgets.QWidget()
+                row_w.setStyleSheet("background: transparent; border: none;")
+                rlay = QtWidgets.QHBoxLayout(row_w)
+                rlay.setContentsMargins(5, 3, 6, 3)
+                rlay.setSpacing(6)
+
+                vis_btn = QtWidgets.QToolButton()
+                vis_btn.setText("👁" if lyr.visible else "—")
+                vis_btn.setFixedWidth(22)
+                vis_btn.setCursor(QtCore.Qt.PointingHandCursor)
+                vis_bg = "#213854" if lyr.visible else "#1E222A"
+                vis_col = "#7CC0FF" if lyr.visible else "#5A6274"
+                vis_btn.setStyleSheet(
+                    f"QToolButton {{ color: {vis_col}; background-color: {vis_bg}; "
+                    f"border: 1px solid #2F394A; border-radius: 4px; font-size: 11px; padding: 2px; }}"
+                )
+                vis_btn.clicked.connect(lambda _=False, r=row_idx: self.toggleVisDisplayRow.emit(r))
+                rlay.addWidget(vis_btn)
+
+                thumb_lbl = QtWidgets.QLabel()
+                thumb_lbl.setFixedSize(30, 30)
+                thumb_lbl.setPixmap(make_layer_thumb_pixmap(lyr.thumbnail(30)))
+                rlay.addWidget(thumb_lbl)
+
+                name_lbl = QtWidgets.QLabel(lyr.name)
+                text_col = "#F0F4FC" if lyr.visible else "#6E7789"
+                weight = "bold" if row_idx == active_display_row else "normal"
+                name_lbl.setStyleSheet(
+                    f"color: {text_col}; font-size: 11px; font-weight: {weight}; background: transparent;"
+                )
+                rlay.addWidget(name_lbl, 1)
+
+                badge_txt = badge_map.get(lyr.blend_mode, "")
+                if lyr.alpha_locked or lyr.clip_alpha:
+                    badge_txt = (badge_txt + " α").strip()
+                if lyr.locked:
+                    badge_txt = (badge_txt + " 🔒").strip()
+                if badge_txt:
+                    b_lbl = QtWidgets.QLabel(badge_txt)
+                    b_lbl.setStyleSheet(
+                        "color: #9EC2F2; background-color: #212C3E; border-radius: 3px; "
+                        "padding: 1px 4px; font-size: 9px; font-weight: bold;"
+                    )
+                    rlay.addWidget(b_lbl)
+
+                op_pct = int(round(lyr.opacity * 100))
+                op_lbl = QtWidgets.QLabel(f"{op_pct}%")
+                op_lbl.setStyleSheet("color: #8892A4; font-size: 10px; background: transparent;")
+                rlay.addWidget(op_lbl)
+
+                self.list_widget.setItemWidget(item, row_w)
+
+            if 0 <= active_display_row < len(display_layers):
+                self.list_widget.setCurrentRow(active_display_row)
+                act = display_layers[active_display_row]
+                b_idx = self.cmb_blend.findData(act.blend_mode)
+                if b_idx >= 0:
+                    self.cmb_blend.setCurrentIndex(b_idx)
+                self.btn_alpha_lock.setChecked(act.alpha_locked)
+                self.btn_clip_alpha.setChecked(act.clip_alpha)
+                self.btn_del.setEnabled((not act.locked) and len(display_layers) > 1)
+                if not self.slider_layer_op.isSliderDown():
+                    pct = int(round(act.opacity * 100))
+                    self.slider_layer_op.setValue(pct)
+                    self.lbl_layer_op_val.setText(f"{pct}%")
+        finally:
+            self._updating = False
+
+    def retranslate(self, lang):
+        self._lang = lang
+        s = STRINGS[lang]
+        self.hdr_lbl.setText(s["panel_layers"])
+        self.btn_solo.setText(s["solo_on"] if self.btn_solo.isChecked() else s["solo_off"])
+        self.btn_solo.setToolTip(s["solo_tip"])
+        self.btn_add.setText(s["btn_add_layer"])
+        self.btn_add.setToolTip(s["btn_add_layer_tip"])
+        self.btn_add_menu.setToolTip(s["btn_add_type_tip"])
+        self.act_add_normal.setText(s["menu_add_normal"])
+        self.act_add_ink.setText(s["menu_add_ink"])
+        self.act_add_base.setText(s["menu_add_base"])
+        self.act_add_shadow.setText(s["menu_add_shadow"])
+        self.act_add_glow.setText(s["menu_add_glow"])
+        self.act_extract_ink.setText(s["menu_extract_ink"])
+
+        self.btn_dup.setText(s["btn_dup_layer"])
+        self.btn_dup.setToolTip(s["btn_dup_tip"])
+        self.btn_ren.setText(s["btn_ren_layer"])
+        self.btn_ren.setToolTip(s["btn_ren_tip"])
+        self.btn_del.setText(s["btn_del_layer"])
+        self.btn_del.setToolTip(s["btn_del_tip"])
+
+        self._updating = True
+        try:
+            for i, (_, key, _) in enumerate(BLEND_MODES):
+                if i < self.cmb_blend.count():
+                    self.cmb_blend.setItemText(i, s[key])
+        finally:
+            self._updating = False
+
+        self.btn_alpha_lock.setText(s["alpha_lock"])
+        self.btn_alpha_lock.setToolTip(s["alpha_lock_tip"])
+        self.btn_clip_alpha.setText(s["clip_alpha"])
+        self.btn_clip_alpha.setToolTip(s["clip_alpha_tip"])
+        self.lbl_layer_op.setText(s["layer_opacity"])
+        self.btn_up.setText(s["btn_up"])
+        self.btn_up.setToolTip(s["btn_up_tip"])
+        self.btn_down.setText(s["btn_down"])
+        self.btn_down.setToolTip(s["btn_down_tip"])
+        self.lbl_combine.setText(s["sec_combine"])
+        self.btn_merge_down.setText(s["btn_merge_down"])
+        self.btn_merge_down.setToolTip(s["btn_merge_down_tip"])
+        self.btn_combine_vis.setText(s["btn_combine_vis"])
+        self.btn_combine_vis.setToolTip(s["btn_combine_vis_tip"])
+        self.btn_flatten.setText(s["btn_flatten"])
+        self.btn_flatten.setToolTip(s["btn_flatten_tip"])
+
+
+class MRNewCanvasDialog(QtWidgets.QDialog):
+    PRESETS = [
+        ("preset_manga", 1500, 2100),
+        ("preset_illust", 1800, 2400),
+        ("preset_wide", 2400, 1600),
+    ]
+
+    def __init__(self, lang="en", parent=None):
+        super().__init__(parent)
+        s = STRINGS[lang]
+        self.setWindowTitle(s["dlg_new_title"])
+        self.setFixedWidth(360)
+        self.setStyleSheet(
+            "QDialog { background-color: #1B1E26; color: #E5ECF6; }"
+            "QRadioButton { color: #DCE3F0; font-size: 12px; padding: 6px; }"
+            "QPushButton { background-color: #29303D; color: #E5ECF6; border: 1px solid #3A4456; "
+            "border-radius: 5px; padding: 6px 14px; font-size: 11px; }"
+            "QPushButton#primary { background-color: #1F578F; border-color: #4696E6; font-weight: bold; }"
+        )
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(16, 16, 16, 16)
+        lay.setSpacing(10)
+
+        self.radios = []
+        for idx, (key, w, h) in enumerate(self.PRESETS):
+            rb = QtWidgets.QRadioButton(s[key])
+            if idx == 0:
+                rb.setChecked(True)
+            self.radios.append((rb, w, h))
+            lay.addWidget(rb)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.addStretch(1)
+        b_cancel = QtWidgets.QPushButton(s["dlg_cancel"])
+        b_ok = QtWidgets.QPushButton(s["dlg_create"])
+        b_ok.setObjectName("primary")
+        b_cancel.clicked.connect(self.reject)
+        b_ok.clicked.connect(self.accept)
+        btns.addWidget(b_cancel)
+        btns.addWidget(b_ok)
+        lay.addLayout(btns)
+
+    def selected_dimensions(self):
+        for rb, w, h in self.radios:
+            if rb.isChecked():
+                return w, h
+        return 1500, 2100
+
+
+class MRMinimalSplash(QtWidgets.QWidget):
+    """Frameless translucent obsidian-dark Antigravity-style 'MR' startup screen."""
+
+    def __init__(self):
+        super().__init__(
+            None,
+            QtCore.Qt.FramelessWindowHint
+            | QtCore.Qt.WindowStaysOnTopHint
+            | QtCore.Qt.SplashScreen,
+        )
+        self.setAttribute(QtCore.Qt.WA_TranslucentBackground, True)
+        self.setFixedSize(560, 340)
+
+        screen = QtWidgets.QApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            self.move(geo.center() - self.rect().center())
+
+        self._phase = 0.0
+        self._badge = make_mr_badge_pixmap(112)
+        self._timer = QtCore.QTimer(self)
+        self._timer.setInterval(16)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start()
+
+    def _tick(self):
+        self._phase = (self._phase + 0.025) % 1.0
+        self.update()
+
+    def paintEvent(self, event):
+        import math
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+
+        card = QtCore.QRectF(2.0, 2.0, self.width() - 4.0, self.height() - 4.0)
+        bg = QtGui.QLinearGradient(0, 0, 0, self.height())
+        bg.setColorAt(0.0, QtGui.QColor("#11151F"))
+        bg.setColorAt(1.0, QtGui.QColor("#0A0D13"))
+        p.setBrush(QtGui.QBrush(bg))
+        p.setPen(QtGui.QPen(QtGui.QColor("#222B3C"), 1.5))
+        p.drawRoundedRect(card, 18.0, 18.0)
+
+        cx = self.width() / 2.0
+        cy = self.height() * 0.45
+        glow = QtGui.QRadialGradient(cx, cy, 165.0)
+        glow.setColorAt(0.0, QtGui.QColor(53, 173, 255, 34))
+        glow.setColorAt(1.0, QtGui.QColor(53, 173, 255, 0))
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QBrush(glow))
+        p.drawEllipse(QtCore.QPointF(cx, cy), 165.0, 165.0)
+
+        p.drawPixmap(int(cx - 56), int(cy - 56), self._badge)
+
+        # Whisper-thin cyan shimmer progress bar
+        track_w = 116.0
+        seg_w = 44.0
+        tx = cx - track_w / 2.0
+        ty = cy + 78.0
+        p.setBrush(QtGui.QColor("#1B2333"))
+        p.drawRoundedRect(QtCore.QRectF(tx, ty, track_w, 3.5), 1.75, 1.75)
+
+        pos = 0.5 - 0.5 * math.cos(self._phase * 2.0 * math.pi)
+        sx = tx + (track_w - seg_w) * pos
+        p.setBrush(QtGui.QColor("#35ADFF"))
+        p.drawRoundedRect(QtCore.QRectF(sx, ty, seg_w, 3.5), 1.75, 1.75)
+        p.end()
+
+    def fade_and_close(self, on_done=None):
+        self._anim = QtCore.QPropertyAnimation(self, b"windowOpacity")
+        self._anim.setDuration(240)
+        self._anim.setStartValue(1.0)
+        self._anim.setEndValue(0.0)
+
+        def _finish():
+            self._timer.stop()
+            self.close()
+            if on_done:
+                on_done()
+
+        self._anim.finished.connect(_finish)
+        self._anim.start()

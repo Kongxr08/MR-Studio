@@ -1,0 +1,2410 @@
+import ctypes
+import json
+import os
+import sys
+import traceback
+from PyQt5 import QtCore, QtGui, QtWidgets
+from .canvas_view import MRCanvasView
+from .color_wheel import MRColorPanel
+from .engine import MRDocument
+from .i18n import APP_STYLESHEET, STRINGS
+from .ui_panels import (
+    MRLayerControl,
+    MRMinimalSplash,
+    MRNewCanvasDialog,
+    MRToolRail,
+    MRTopBar,
+    make_mr_badge_pixmap,
+)
+from .video_engine import MRTimelapseRecorder
+from .video_studio_ui import MRVideoStudioWorkspace
+from .retouch_engine import NATIVE_DSP
+from .retouch_studio_ui import MRRetouchStudioWorkspace
+from .async_workers import MRAutoSaveManager
+from .manga_tools import MRMangaFXDialog, MRReferencePinboard, MRSpeechBubbleDialog
+
+
+DEFAULT_TOOL_SIZES = {
+    "pencil": 7,
+    "gpen": 10,
+    "eraser": 36,
+    "cel": 42,
+    "tone": 68,
+    "airbrush": 135,
+    "blender": 55,
+}
+
+
+def _prefs_path():
+    app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    portable_dir = os.path.join(app_root, "user_data")
+    try:
+        os.makedirs(portable_dir, exist_ok=True)
+        return os.path.join(portable_dir, "mr_studio_prefs.json")
+    except OSError:
+        return os.path.join(os.path.expanduser("~"), ".mr_studio_prefs.json")
+
+
+def load_prefs():
+    try:
+        p = _prefs_path()
+        if os.path.exists(p):
+            with open(p, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {"lang": "zh"}
+
+
+def save_prefs(data):
+    try:
+        with open(_prefs_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+    except Exception:
+        pass
+
+
+class MRMainWindow(QtWidgets.QMainWindow):
+    def __init__(self, app_dir):
+        super().__init__()
+        self.app_dir = app_dir
+        self.prefs = load_prefs()
+        self.lang = self.prefs.get("lang", "zh")
+        if self.lang not in ("en", "zh"):
+            self.lang = "zh"
+
+        self.tool_sizes = dict(DEFAULT_TOOL_SIZES)
+        self.document = None
+        self._stashed_main_draw_doc = None
+        self._active_video_link = None  # dict: {"mode": "draw"|"retouch", "clip_idx": int, "title": str}
+        self.timelapse = MRTimelapseRecorder()
+        self.autosave = MRAutoSaveManager()
+        self.recent_files = [p for p in self.prefs.get("recent_files", []) if isinstance(p, str)]
+        self._win32_icons = []
+
+        self.setObjectName("MRRoot")
+        self.setStyleSheet(APP_STYLESHEET)
+        self.resize(1440, 900)
+        self._apply_window_icon()
+
+        # Root layout: Top Bar + Stacked Workspace [Page 0: Pure Drawing | Page 1: Video Editing Studio]
+        root = QtWidgets.QWidget(self)
+        root.setObjectName("MRRoot")
+        root_lay = QtWidgets.QVBoxLayout(root)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(0)
+
+        self.top_bar = MRTopBar(root)
+        root_lay.addWidget(self.top_bar)
+
+        # 3-Module Dynamic Link Round-Trip Banner (shown when editing a Video Clip live inside Draw or Retouch!)
+        self.link_banner = QtWidgets.QFrame(root)
+        self.link_banner.setFixedHeight(38)
+        self.link_banner.setStyleSheet(
+            "QFrame { background-color: #1A2F42; border-bottom: 1px solid #3C8CE7; }"
+        )
+        lb_lay = QtWidgets.QHBoxLayout(self.link_banner)
+        lb_lay.setContentsMargins(14, 4, 14, 4)
+        lb_lay.setSpacing(8)
+        self.lbl_link_banner = QtWidgets.QLabel("")
+        self.lbl_link_banner.setStyleSheet("color: #EAF4FF; font-size: 11px; font-weight: bold; border: none;")
+        lb_lay.addWidget(self.lbl_link_banner, 1)
+
+        self.btn_link_sync = QtWidgets.QPushButton()
+        self.btn_link_sync.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_link_sync.setStyleSheet(
+            "QPushButton { background-color: #1E6B5E; color: #FFFFFF; border: 1px solid #49C5B0; "
+            "border-radius: 5px; padding: 4px 12px; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #268777; }"
+        )
+        self.btn_link_sync.clicked.connect(self.commit_dynamic_link_sync)
+
+        self.btn_link_append = QtWidgets.QPushButton()
+        self.btn_link_append.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_link_append.setStyleSheet(
+            "QPushButton { background-color: #24456E; color: #E8F2FF; border: 1px solid #4A88D9; "
+            "border-radius: 5px; padding: 4px 10px; font-size: 10px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #2E588C; }"
+        )
+        self.btn_link_append.clicked.connect(self.append_dynamic_link_as_new_clip)
+
+        self.btn_link_cancel = QtWidgets.QPushButton()
+        self.btn_link_cancel.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_link_cancel.setStyleSheet(
+            "QPushButton { background-color: #36252B; color: #F2CCD2; border: 1px solid #69414B; "
+            "border-radius: 5px; padding: 4px 9px; font-size: 10px; }"
+            "QPushButton:hover { background-color: #5E2B35; color: #FFFFFF; }"
+        )
+        self.btn_link_cancel.clicked.connect(self.cancel_dynamic_link)
+
+        lb_lay.addWidget(self.btn_link_sync)
+        lb_lay.addWidget(self.btn_link_append)
+        lb_lay.addWidget(self.btn_link_cancel)
+        self.link_banner.hide()
+        root_lay.addWidget(self.link_banner)
+
+        self.workspace_stack = QtWidgets.QStackedWidget(root)
+
+        # Page 0: Pure Drawing & Picture Rendering Workspace (100% undisturbed)
+        draw_page = QtWidgets.QWidget(self.workspace_stack)
+        work_row = QtWidgets.QHBoxLayout(draw_page)
+        work_row.setContentsMargins(0, 0, 0, 0)
+        work_row.setSpacing(0)
+
+        self.tool_rail = MRToolRail(draw_page)
+        work_row.addWidget(self.tool_rail)
+
+        center_wrap = QtWidgets.QWidget(draw_page)
+        center_lay = QtWidgets.QVBoxLayout(center_wrap)
+        center_lay.setContentsMargins(0, 0, 0, 0)
+        center_lay.setSpacing(0)
+        self.canvas = MRCanvasView(center_wrap)
+        center_lay.addWidget(self.canvas, 1)
+        work_row.addWidget(center_wrap, 1)
+
+        right_col = QtWidgets.QWidget(draw_page)
+        right_col.setFixedWidth(286)
+        right_lay = QtWidgets.QVBoxLayout(right_col)
+        right_lay.setContentsMargins(0, 0, 0, 0)
+        right_lay.setSpacing(0)
+
+        self.color_panel = MRColorPanel(right_col)
+        self.color_panel.setFixedHeight(238)
+        self.layer_control = MRLayerControl(right_col)
+        right_lay.addWidget(self.color_panel)
+        right_lay.addWidget(self.layer_control, 1)
+        work_row.addWidget(right_col)
+
+        # Page 1: Built-in Pro Photo Retouching & Illustration Post-Processing Studio
+        self.retouch_studio = MRRetouchStudioWorkspace(self.workspace_stack)
+
+        # Page 2: Built-in Pro Multi-Track Video Editing & Motion Manga Studio
+        self.video_studio = MRVideoStudioWorkspace(self.workspace_stack)
+
+        self.workspace_stack.addWidget(draw_page)
+        self.workspace_stack.addWidget(self.retouch_studio)
+        self.workspace_stack.addWidget(self.video_studio)
+        root_lay.addWidget(self.workspace_stack, 1)
+
+        self.toast_lbl = QtWidgets.QLabel(root)
+        self.toast_lbl.setStyleSheet(
+            "background-color: rgba(24, 30, 42, 236); color: #ECF3FF; "
+            "border: 1px solid #3F6FA8; border-radius: 6px; padding: 6px 14px; font-size: 11px; font-weight: bold;"
+        )
+        self.toast_lbl.hide()
+        self._toast_timer = QtCore.QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(self.toast_lbl.hide)
+
+        self.setCentralWidget(root)
+
+        self.ref_pinboard = MRReferencePinboard(self)
+        self.ref_pinboard.colorPicked.connect(self._on_ref_pin_color_picked)
+        self.ref_pinboard.finished.connect(
+            lambda _: (
+                self.top_bar.btn_ref_pin.blockSignals(True),
+                self.top_bar.btn_ref_pin.setChecked(False),
+                self.top_bar.btn_ref_pin.blockSignals(False),
+            )
+        )
+
+        self._autosave_timer = QtCore.QTimer(self)
+        self._autosave_timer.setInterval(45000)
+        self._autosave_timer.timeout.connect(self._run_silent_autosave)
+        self._autosave_timer.start()
+
+        self._wire_signals()
+        self._register_shortcuts()
+        self.apply_language(self.lang)
+
+        # Create initial ready-to-draw 300 DPI Manga & Rendering canvas immediately
+        self._new_default_canvas(1500, 2100)
+        self.select_tool("gpen")
+
+    def _apply_window_icon(self):
+        ico_path = os.path.join(self.app_dir, "assets", "MR.ico")
+        qicon = QtGui.QIcon(ico_path) if os.path.exists(ico_path) else QtGui.QIcon(make_mr_badge_pixmap(64))
+        QtWidgets.QApplication.instance().setWindowIcon(qicon)
+        self.setWindowIcon(qicon)
+
+        if os.path.exists(ico_path) and os.name == "nt":
+            try:
+                hwnd = int(self.winId())
+                user32 = ctypes.windll.user32
+                h_big = user32.LoadImageW(0, ico_path, 1, 256, 256, 0x0010)
+                h_sm = user32.LoadImageW(0, ico_path, 1, 32, 32, 0x0010)
+                if h_big:
+                    self._win32_icons.append(h_big)
+                    user32.SendMessageW(hwnd, 0x0080, 1, h_big)
+                if h_sm:
+                    self._win32_icons.append(h_sm)
+                    user32.SendMessageW(hwnd, 0x0080, 0, h_sm)
+            except Exception:
+                pass
+
+    def closeEvent(self, event):
+        # Gracefully stop background QThreads (media pre-warm, video export, batch retouch) before exit
+        try:
+            self._autosave_timer.stop()
+            self.video_studio.shutdown_workers()
+            bw = getattr(self.retouch_studio, "_batch_worker", None)
+            if bw is not None and bw.isRunning():
+                bw.requestInterruption()
+                bw.wait(10000)
+            self.ref_pinboard.hide()
+        except Exception:
+            pass
+        super().closeEvent(event)
+
+    def show_toast(self, text):
+        self.toast_lbl.setText(text)
+        self.toast_lbl.adjustSize()
+        x = max(12, (self.width() - self.toast_lbl.width()) // 2)
+        y = max(12, self.height() - self.toast_lbl.height() - 24)
+        self.toast_lbl.move(x, y)
+        self.toast_lbl.raise_()
+        self.toast_lbl.show()
+        self._toast_timer.start(1900)
+
+    def _wire_signals(self):
+        self.top_bar.workspaceModeChanged.connect(self.switch_workspace_mode)
+        self.top_bar.timelapseToggled.connect(self.set_timelapse_enabled)
+        self.top_bar.newClicked.connect(self.prompt_new_canvas)
+        self.top_bar.openClicked.connect(self.open_file_dialog)
+        self.top_bar.saveClicked.connect(self.save_project_dialog)
+        self.top_bar.exportClicked.connect(self.export_image_dialog)
+        self.top_bar.undoClicked.connect(self.do_undo)
+        self.top_bar.redoClicked.connect(self.do_redo)
+        self.top_bar.sizeChanged.connect(self.set_brush_size)
+        self.top_bar.opacityChanged.connect(self.set_brush_opacity)
+        self.top_bar.stabilizerChanged.connect(self.set_stabilizer)
+        self.top_bar.mirrorToggled.connect(self.canvas.set_mirror)
+        self.top_bar.fitClicked.connect(self.canvas.fit_to_view)
+        self.top_bar.refPinToggled.connect(self.toggle_ref_pinboard)
+        self.top_bar.recent_menu.aboutToShow.connect(self._populate_recent_menu)
+        self.top_bar.pipeToRetouchClicked.connect(self.quick_pipe_draw_to_retouch)
+        self.top_bar.pipeToVideoClicked.connect(self.quick_pipe_draw_to_video)
+        self.top_bar.langToggleClicked.connect(self.toggle_language)
+
+        self.tool_rail.toolSelected.connect(self.select_tool)
+        self.tool_rail.mangaFXClicked.connect(self.open_manga_fx_dialog)
+        self.tool_rail.resetInkClicked.connect(self.reset_ink_colors)
+        self.tool_rail.swapColorClicked.connect(self.swap_colors)
+
+        self.color_panel.colorSelected.connect(self.set_foreground_color)
+        self.canvas.colorSampled.connect(self._on_canvas_color_sampled)
+        self.canvas.strokeFinished.connect(self._on_stroke_finished)
+        self.canvas.speechBubbleRequested.connect(self.open_speech_bubble_at)
+
+        self.retouch_studio.requestImportDrawingCanvas.connect(self.send_canvas_to_retouch)
+        self.retouch_studio.requestImportActiveLayer.connect(self.send_active_layer_to_retouch)
+        self.retouch_studio.sendRetouchedToDrawing.connect(self.receive_retouched_to_drawing)
+        self.retouch_studio.sendRetouchedToVideo.connect(self.receive_retouched_to_video)
+        self.retouch_studio.sendCutoutToVideoPiP.connect(self.receive_cutout_to_video_pip)
+        self.retouch_studio.toastRequested.connect(self.show_toast)
+
+        self.video_studio.requestCurrentCanvasClip.connect(self.send_canvas_to_video)
+        self.video_studio.requestLayerBreakdownClips.connect(self.send_layer_breakdown_to_video)
+        self.video_studio.requestTimelapseClip.connect(self.send_timelapse_to_video)
+        self.video_studio.requestActiveLayerPiP.connect(self.send_active_layer_to_video_pip)
+        self.video_studio.sendFrameToDrawing.connect(self.receive_frame_from_video)
+        self.video_studio.requestLinkClipToDraw.connect(self.start_link_clip_to_draw)
+        self.video_studio.requestLinkClipToRetouch.connect(self.start_link_clip_to_retouch)
+        self.video_studio.toastRequested.connect(self.show_toast)
+
+        self.layer_control.addLayerRequested.connect(self.add_layer)
+        self.layer_control.extractLineartClicked.connect(self.extract_active_lineart)
+        self.layer_control.duplicateClicked.connect(self.duplicate_layer)
+        self.layer_control.renameClicked.connect(self.rename_layer)
+        self.layer_control.deleteClicked.connect(self.delete_layer)
+        self.layer_control.soloToggled.connect(self.toggle_solo_mode)
+        self.layer_control.selectDisplayRow.connect(self.select_display_row)
+        self.layer_control.toggleVisDisplayRow.connect(self.toggle_vis_display_row)
+        self.layer_control.blendModeChanged.connect(self.set_layer_blend)
+        self.layer_control.alphaLockToggled.connect(self.set_layer_alpha_lock)
+        self.layer_control.clipAlphaToggled.connect(self.set_layer_clip_alpha)
+        self.layer_control.layerOpacityChanged.connect(self.set_layer_opacity)
+        self.layer_control.moveLayer.connect(self.move_layer)
+        self.layer_control.mergeDownClicked.connect(self.merge_down)
+        self.layer_control.combineVisibleClicked.connect(self.combine_visible)
+        self.layer_control.flattenAllClicked.connect(self.flatten_all)
+
+    def _register_shortcuts(self):
+        draw_only_binds = [
+            ("Ctrl+N", self.prompt_new_canvas),
+            ("1", lambda: self.select_tool("pencil")),
+            ("2", lambda: self.select_tool("gpen")),
+            ("B", lambda: self.select_tool("gpen")),
+            ("E", lambda: self.select_tool("eraser")),
+            ("F", lambda: self.select_tool("fill")),
+            ("4", lambda: self.select_tool("cel")),
+            ("5", lambda: self.select_tool("airbrush")),
+            ("6", lambda: self.select_tool("blender")),
+            ("G", lambda: self.select_tool("tone")),
+            ("T", lambda: self.select_tool("bubble")),
+            ("P", lambda: self.select_tool("picker")),
+            ("Ctrl+T", lambda: self.select_tool("transform")),
+            ("D", self.reset_ink_colors),
+            ("X", self.swap_colors),
+            ("M", lambda: self.top_bar.btn_mirror.toggle()),
+            ("[", lambda: self.adjust_brush_size(-3)),
+            ("]", lambda: self.adjust_brush_size(3)),
+        ]
+        for seq, fn in draw_only_binds:
+            sc = QtWidgets.QShortcut(QtGui.QKeySequence(seq), self)
+            sc.activated.connect(lambda f=fn: f() if self.workspace_stack.currentIndex() == 0 else None)
+
+        dual_binds = [
+            ("Ctrl+O", self._dispatch_open),
+            ("Ctrl+S", self._dispatch_save),
+            ("Ctrl+E", self._dispatch_export),
+            ("Ctrl+0", self._dispatch_fit),
+            ("Ctrl+Z", self.do_undo),
+            ("Ctrl+Y", self.do_redo),
+            ("Ctrl+Shift+Z", self.do_redo),
+        ]
+        for seq, fn in dual_binds:
+            sc = QtWidgets.QShortcut(QtGui.QKeySequence(seq), self)
+            sc.activated.connect(fn)
+
+    def _dispatch_open(self):
+        idx = self.workspace_stack.currentIndex()
+        if idx == 0:
+            self.open_file_dialog()
+        elif idx == 1:
+            self.retouch_studio.open_photo_dialog()
+        else:
+            self.video_studio.open_mrv_dialog()
+
+    def _dispatch_save(self):
+        idx = self.workspace_stack.currentIndex()
+        if idx == 0:
+            self.save_project_dialog()
+        elif idx == 1:
+            self.retouch_studio.export_photo_dialog()
+        else:
+            self.video_studio.save_mrv_dialog()
+
+    def _dispatch_export(self):
+        idx = self.workspace_stack.currentIndex()
+        if idx == 0:
+            self.export_image_dialog()
+        elif idx == 1:
+            self.retouch_studio.export_photo_dialog()
+        else:
+            self.video_studio.export_master_dialog()
+
+    def _dispatch_fit(self):
+        idx = self.workspace_stack.currentIndex()
+        if idx == 0:
+            self.canvas.fit_to_view()
+        elif idx == 1:
+            self.retouch_studio.canvas.fit_to_view()
+
+    def switch_workspace_mode(self, mode):
+        if mode == "retouch":
+            self.video_studio.stop_playback_if_running()
+            self.workspace_stack.setCurrentIndex(1)
+            self.retouch_studio.setFocus()
+            self.retouch_studio.canvas.fit_to_view()
+        elif mode == "video":
+            self.workspace_stack.setCurrentIndex(2)
+            self.video_studio.setFocus()
+        else:
+            self.video_studio.stop_playback_if_running()
+            self.workspace_stack.setCurrentIndex(0)
+
+    def set_timelapse_enabled(self, enabled):
+        self.timelapse.enabled = bool(enabled)
+        if enabled and self.document is not None:
+            self.timelapse.record_snapshot(self.document.composite_image)
+
+    def _on_stroke_finished(self):
+        self._refresh_layers_ui()
+        if self.timelapse.enabled and self.document is not None:
+            self.timelapse.record_snapshot(self.document.composite_image)
+
+    def quick_pipe_draw_to_retouch(self):
+        self.send_canvas_to_retouch()
+        self.top_bar._switch_mode_ui("retouch")
+
+    def quick_pipe_draw_to_video(self):
+        self.send_canvas_to_video()
+        self.top_bar._switch_mode_ui("video")
+
+    # ---------------- 3-Module Closed-Loop Dynamic Link (Video ⇄ Draw ⇄ Retouch) ----------------
+
+    def _refresh_link_banner_text(self):
+        if not self._active_video_link:
+            self.link_banner.hide()
+            return
+        s = STRINGS[self.lang]
+        info = self._active_video_link
+        tmpl = s["link_banner_draw"] if info["mode"] == "draw" else s["link_banner_retouch"]
+        self.lbl_link_banner.setText(tmpl.format(idx=info["clip_idx"] + 1, title=info["title"]))
+        self.btn_link_sync.setText(s["link_btn_sync"])
+        self.btn_link_append.setText(s["link_btn_append"])
+        self.btn_link_cancel.setText(s["link_btn_cancel"])
+        self.link_banner.show()
+
+    def start_link_clip_to_draw(self, clip_idx, base_frame_qimg, paint_overlay_qimg, clip_title):
+        if base_frame_qimg is None or base_frame_qimg.isNull():
+            return
+        if self._stashed_main_draw_doc is None and self.document is not None:
+            self._stashed_main_draw_doc = self.document
+
+        from .engine import MRLayer
+        w, h = base_frame_qimg.width(), base_frame_qimg.height()
+        linked_doc = MRDocument(w, h, 300)
+        base_lyr = MRLayer(w, h, "VideoFrame_Base", locked=True, is_paper=True)
+        base_lyr.image = base_frame_qimg.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
+
+        paint_lyr = MRLayer(w, h, "Clip_Paint_Overlay")
+        if paint_overlay_qimg is not None and not paint_overlay_qimg.isNull():
+            scaled_p = paint_overlay_qimg.scaled(w, h, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation)
+            paint_lyr.image = scaled_p.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
+
+        fx_glow = MRLayer(w, h, "Clip_Glow_FX", blend_mode="add", opacity=1.0)
+        linked_doc.layers = [base_lyr, paint_lyr, fx_glow]
+        linked_doc.active_index = 1
+        linked_doc.recomposite_all()
+        self._bind_document(linked_doc)
+
+        self._active_video_link = {"mode": "draw", "clip_idx": clip_idx, "title": clip_title}
+        self._refresh_link_banner_text()
+        self.top_bar._switch_mode_ui("draw")
+        self.canvas.fit_to_view()
+
+    def start_link_clip_to_retouch(self, clip_idx, raw_frame_qimg, retouch_params, clip_title):
+        if raw_frame_qimg is None or raw_frame_qimg.isNull():
+            return
+        rs = self.retouch_studio
+        rs.session.load_qimage(raw_frame_qimg, reset_history=True)
+        if retouch_params is not None:
+            rs.session.params = retouch_params.clone()
+            rs._sync_inspector_from_params()
+            rs.session.develop(fast_preview=False)
+        self._active_video_link = {"mode": "retouch", "clip_idx": clip_idx, "title": clip_title}
+        self._refresh_link_banner_text()
+        self.top_bar._switch_mode_ui("retouch")
+        rs.canvas.fit_to_view()
+
+    def _extract_linked_draw_transparent_overlay(self):
+        if self.document is None or len(self.document.layers) < 2:
+            return QtGui.QImage()
+        saved_vis = [lyr.visible for lyr in self.document.layers]
+        try:
+            self.document.layers[0].visible = False
+            self.document.recomposite_all()
+            overlay = self.document.composite_image.copy()
+        finally:
+            for i, v in enumerate(saved_vis):
+                self.document.layers[i].visible = v
+            self.document.recomposite_all()
+        return overlay
+
+    def commit_dynamic_link_sync(self):
+        if not self._active_video_link:
+            return
+        info = self._active_video_link
+        c_idx = info["clip_idx"]
+        title = info["title"]
+
+        if info["mode"] == "draw" and self.document is not None:
+            self.document.recomposite_all()
+            full_comp = self.document.composite_image.copy()
+            trans_overlay = self._extract_linked_draw_transparent_overlay()
+            self.video_studio.apply_linked_drawing_to_clip(c_idx, full_comp, trans_overlay)
+            if self._stashed_main_draw_doc is not None:
+                self._bind_document(self._stashed_main_draw_doc)
+                self._stashed_main_draw_doc = None
+        elif info["mode"] == "retouch":
+            rs = self.retouch_studio
+            base_copy = rs.session.base_image.copy()
+            params_copy = rs.session.params.clone()
+            self.video_studio.apply_linked_retouch_to_clip(c_idx, base_copy, params_copy)
+
+        self._active_video_link = None
+        self.link_banner.hide()
+        self.top_bar._switch_mode_ui("video")
+        self.show_toast(STRINGS[self.lang]["toast_link_synced"] + title)
+
+    def append_dynamic_link_as_new_clip(self):
+        if not self._active_video_link:
+            return
+        info = self._active_video_link
+        if info["mode"] == "draw" and self.document is not None:
+            self.document.recomposite_all()
+            img = self.document.composite_image.copy()
+            if self._stashed_main_draw_doc is not None:
+                self._bind_document(self._stashed_main_draw_doc)
+                self._stashed_main_draw_doc = None
+        else:
+            img = self.retouch_studio.session.develop_full_for_export()
+        clip = self.video_studio.engine.create_clip_from_qimage(img, title=f"Edited_{info['title']}", duration=2.5)
+        self.video_studio.add_clip(clip)
+        self._active_video_link = None
+        self.link_banner.hide()
+        self.top_bar._switch_mode_ui("video")
+        self.show_toast(STRINGS[self.lang]["toast_clip_added"] + clip.title)
+
+    def cancel_dynamic_link(self):
+        if self._active_video_link and self._active_video_link["mode"] == "draw" and self._stashed_main_draw_doc is not None:
+            self._bind_document(self._stashed_main_draw_doc)
+            self._stashed_main_draw_doc = None
+        self._active_video_link = None
+        self.link_banner.hide()
+        self.top_bar._switch_mode_ui("video")
+
+    def send_canvas_to_retouch(self):
+        if self.document is None:
+            return
+        self.document.recomposite_all()
+        self.retouch_studio.load_external_image(self.document.composite_image.copy(), "Manga_Canvas")
+
+    def send_active_layer_to_retouch(self):
+        if self.document is None or self.document.active_layer() is None:
+            return
+        act = self.document.active_layer()
+        self.retouch_studio.load_external_image(act.image.copy(), act.name)
+
+    def receive_retouched_to_drawing(self, qimg, name):
+        if self.document is None or qimg is None or qimg.isNull():
+            return
+        lyr = self.document.add_layer("normal", name=name)
+        scaled = qimg.scaled(
+            self.document.width, self.document.height,
+            QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation,
+        )
+        p = QtGui.QPainter(lyr.image)
+        ox = (self.document.width - scaled.width()) // 2
+        oy = (self.document.height - scaled.height()) // 2
+        p.drawImage(ox, oy, scaled)
+        p.end()
+        self.document.recomposite_all()
+        self._refresh_layers_ui()
+        self.top_bar._switch_mode_ui("draw")
+        self.show_toast(STRINGS[self.lang]["toast_ret_to_draw"])
+
+    def receive_retouched_to_video(self, qimg, name):
+        clip = self.video_studio.engine.create_clip_from_qimage(qimg.copy(), title=name, duration=3.0)
+        self.video_studio.add_clip(clip)
+        self.top_bar._switch_mode_ui("video")
+        self.show_toast(STRINGS[self.lang]["toast_clip_added"] + clip.title)
+
+    def receive_cutout_to_video_pip(self, qimg, name):
+        if qimg is None or qimg.isNull():
+            return
+        import uuid
+        out_png = os.path.join(self.video_studio.engine.work_dir(), f"pip_cutout_{uuid.uuid4().hex[:8]}.png")
+        qimg.save(out_png, "PNG")
+        pip = self.video_studio.engine.probe_pip_media(out_png, start_time=self.video_studio._global_time)
+        pip.title = name
+        pip.scale_pct = 34
+        pip.keyframe_anim = "talk_bounce"
+        self.video_studio.add_pip_overlay(pip)
+        self.top_bar._switch_mode_ui("video")
+        self.show_toast(STRINGS[self.lang]["toast_pip_added"] + name)
+
+    def send_canvas_to_video(self):
+        if self.document is None:
+            return
+        self.document.recomposite_all()
+        clip = self.video_studio.engine.create_clip_from_qimage(
+            self.document.composite_image.copy(),
+            title="Manga_Canvas",
+            duration=3.0,
+        )
+        self.video_studio.add_clip(clip)
+        self.show_toast(STRINGS[self.lang]["toast_clip_added"] + clip.title)
+
+    def send_layer_breakdown_to_video(self):
+        if self.document is None:
+            return
+        clips = self.video_studio.engine.create_layer_breakdown_clips(self.document, per_step_sec=1.2)
+        if clips:
+            self.video_studio.add_clips(clips)
+            self.show_toast(f"{STRINGS[self.lang]['toast_clip_added']}{len(clips)} steps")
+
+    def send_timelapse_to_video(self):
+        s = STRINGS[self.lang]
+        mp4 = self.timelapse.compile_timelapse_mp4(fps=12)
+        if not mp4:
+            self.show_toast(s["toast_rec_empty"])
+            return
+        clip = self.video_studio.engine.probe_media(mp4)
+        clip.title = "Speedpaint_Timelapse.mp4"
+        self.video_studio.add_clip(clip)
+        self.show_toast(s["toast_clip_added"] + clip.title)
+
+    def send_active_layer_to_video_pip(self):
+        if self.document is None or self.document.active_layer() is None:
+            return
+        act = self.document.active_layer()
+        src = act.image
+        # Crop transparent margins around separate drawing layer if non-empty for crisp PiP sticker overlay
+        small = src.scaled(300, 300, QtCore.Qt.KeepAspectRatio, QtCore.Qt.FastTransformation)
+        sx = src.width() / max(1, small.width())
+        sy = src.height() / max(1, small.height())
+        min_x, min_y, max_x, max_y = small.width(), small.height(), -1, -1
+        for y in range(small.height()):
+            for x in range(small.width()):
+                if QtGui.qAlpha(small.pixel(x, y)) > 8:
+                    if x < min_x:
+                        min_x = x
+                    if y < min_y:
+                        min_y = y
+                    if x > max_x:
+                        max_x = x
+                    if y > max_y:
+                        max_y = y
+        if max_x >= min_x and max_y >= min_y:
+            pad = 16
+            rx0 = max(0, int(min_x * sx) - pad)
+            ry0 = max(0, int(min_y * sy) - pad)
+            rx1 = min(src.width(), int((max_x + 1) * sx) + pad)
+            ry1 = min(src.height(), int((max_y + 1) * sy) + pad)
+            cutout = src.copy(rx0, ry0, max(2, rx1 - rx0), max(2, ry1 - ry0))
+        else:
+            cutout = src.copy()
+
+        import uuid
+        out_png = os.path.join(self.video_studio.engine.work_dir(), f"pip_layer_{uuid.uuid4().hex[:8]}.png")
+        cutout.save(out_png, "PNG")
+        pip = self.video_studio.engine.probe_pip_media(out_png, start_time=self.video_studio._global_time)
+        pip.title = act.name
+        pip.scale_pct = 24
+        self.video_studio.add_pip_overlay(pip)
+        self.show_toast(STRINGS[self.lang]["toast_pip_added"] + act.name)
+
+    def receive_frame_from_video(self, qimg, name):
+        if self.document is None or qimg is None or qimg.isNull():
+            return
+        lyr = self.document.add_layer("normal", name=name)
+        scaled = qimg.scaled(
+            self.document.width, self.document.height,
+            QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation,
+        )
+        p = QtGui.QPainter(lyr.image)
+        ox = (self.document.width - scaled.width()) // 2
+        oy = (self.document.height - scaled.height()) // 2
+        p.drawImage(ox, oy, scaled)
+        p.end()
+        self.document.recomposite_all()
+        self._refresh_layers_ui()
+        self.top_bar._switch_mode_ui("draw")
+        self.show_toast(STRINGS[self.lang]["toast_frame_sent"])
+
+    def toggle_language(self):
+        new_lang = "en" if self.lang == "zh" else "zh"
+        self.prefs["lang"] = new_lang
+        save_prefs(self.prefs)
+        self.apply_language(new_lang)
+
+    def apply_language(self, lang):
+        self.lang = lang
+        s = STRINGS[lang]
+        self.setWindowTitle(s["app_title"])
+        self.top_bar.retranslate(lang)
+        self.tool_rail.retranslate(lang)
+        self.color_panel.hdr_lbl.setText(s["panel_color"])
+        self.layer_control.retranslate(lang)
+        self.retouch_studio.retranslate(lang)
+        self.video_studio.retranslate(lang)
+        self.ref_pinboard.retranslate(lang)
+        self._refresh_link_banner_text()
+        self._refresh_layers_ui()
+
+    # ---------------- Tools & Colors ----------------
+
+    def select_tool(self, tool_id):
+        prev = self.canvas.current_tool
+        if prev in self.tool_sizes:
+            self.tool_sizes[prev] = int(round(self.canvas.brush_size))
+
+        if tool_id == "fill":
+            lasso = (not self.canvas.lasso_fill_mode) if prev == "fill" else False
+            self.canvas.set_tool("fill", lasso_fill=lasso)
+            self.tool_rail.set_active_tool("fill", lasso_fill=lasso)
+            return
+
+        self.canvas.set_tool(tool_id, lasso_fill=False)
+        self.tool_rail.set_active_tool(tool_id, lasso_fill=False)
+        if tool_id in self.tool_sizes:
+            sz = self.tool_sizes[tool_id]
+            self.canvas.brush_size = float(sz)
+            self.top_bar.set_brush_values_silent(sz, self.canvas.brush_opacity * 100.0)
+
+    def set_brush_size(self, px):
+        self.canvas.brush_size = float(px)
+        if self.canvas.current_tool in self.tool_sizes:
+            self.tool_sizes[self.canvas.current_tool] = int(px)
+        self.canvas.update()
+
+    def adjust_brush_size(self, delta):
+        new_px = max(1, min(300, int(round(self.canvas.brush_size)) + delta))
+        self.set_brush_size(new_px)
+        self.top_bar.set_brush_values_silent(new_px, self.canvas.brush_opacity * 100.0)
+
+    def set_brush_opacity(self, pct):
+        self.canvas.brush_opacity = max(0.01, min(1.0, pct / 100.0))
+
+    def set_stabilizer(self, mode_int):
+        self.canvas.stabilizer_level = int(mode_int)
+
+    def set_foreground_color(self, qcolor):
+        self.canvas.fg_color = QtGui.QColor(qcolor)
+        self.tool_rail.set_swatch_colors(self.canvas.fg_color, self.canvas.bg_color)
+
+    def _on_canvas_color_sampled(self, qcolor):
+        self.color_panel.set_color(qcolor, emit=False)
+        self.tool_rail.set_swatch_colors(self.canvas.fg_color, self.canvas.bg_color)
+
+    def reset_ink_colors(self):
+        self.canvas.fg_color = QtGui.QColor("#141518")
+        self.canvas.bg_color = QtGui.QColor("#FFFFFF")
+        self.color_panel.set_color(self.canvas.fg_color, emit=False)
+        self.tool_rail.set_swatch_colors(self.canvas.fg_color, self.canvas.bg_color)
+
+    def swap_colors(self):
+        self.canvas.fg_color, self.canvas.bg_color = self.canvas.bg_color, self.canvas.fg_color
+        self.color_panel.set_color(self.canvas.fg_color, emit=False)
+        self.tool_rail.set_swatch_colors(self.canvas.fg_color, self.canvas.bg_color)
+
+    # ---------------- Document Lifecycle ----------------
+
+    def _bind_document(self, doc):
+        if self.document is not None:
+            try:
+                self.document.layersChanged.disconnect(self._refresh_layers_ui)
+            except Exception:
+                pass
+        self.document = doc
+        doc.layersChanged.connect(self._refresh_layers_ui)
+        self.canvas.set_document(doc)
+        self._refresh_layers_ui()
+
+    def _new_default_canvas(self, w, h):
+        s = STRINGS[self.lang]
+        labels = {
+            "paper": s["default_paper"],
+            "base": s["default_base"],
+            "shadow": s["default_shadow"],
+            "glow": s["default_glow"],
+            "ink": s["default_ink"],
+        }
+        doc = MRDocument.create_default_manga(w, h, labels=labels)
+        self._bind_document(doc)
+
+    def prompt_new_canvas(self):
+        dlg = MRNewCanvasDialog(lang=self.lang, parent=self)
+        if dlg.exec_() == QtWidgets.QDialog.Accepted:
+            w, h = dlg.selected_dimensions()
+            self._new_default_canvas(w, h)
+
+    def open_file_dialog(self):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            STRINGS[self.lang]["open"],
+            os.path.join(os.path.expanduser("~"), "Pictures"),
+            "MR Project & Images (*.mrp *.png *.jpg *.jpeg *.webp *.bmp)",
+        )
+        if path:
+            doc = MRDocument.load_file(path)
+            self._bind_document(doc)
+            self._record_recent_file(path)
+
+    def save_project_dialog(self):
+        if self.document is None:
+            return
+        s = STRINGS[self.lang]
+        default_path = self.document.file_path or os.path.join(
+            os.path.expanduser("~"), "Pictures", "manga_project.mrp"
+        )
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            s["save"],
+            default_path,
+            "MR Layered Project (*.mrp)",
+        )
+        if path:
+            if not path.lower().endswith(".mrp"):
+                path += ".mrp"
+            self.document.save_project(path)
+            self._record_recent_file(path)
+            self.show_toast(s["toast_saved"] + os.path.basename(path))
+
+    def export_image_dialog(self):
+        if self.document is None:
+            return
+        s = STRINGS[self.lang]
+        default_path = os.path.join(os.path.expanduser("~"), "Pictures", "manga_picture.png")
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            s["export"],
+            default_path,
+            "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg)",
+        )
+        if path:
+            if self.document.export_image(path):
+                self._refresh_layers_ui()
+                self.show_toast(s["toast_exported"] + os.path.basename(path))
+
+    def do_undo(self):
+        idx = self.workspace_stack.currentIndex()
+        if idx == 1:
+            self.retouch_studio.undo_retouch()
+        elif idx == 2:
+            self.video_studio.undo_video()
+        elif self.document is not None:
+            self.document.undo()
+
+    def do_redo(self):
+        idx = self.workspace_stack.currentIndex()
+        if idx == 1:
+            self.retouch_studio.redo_retouch()
+        elif idx == 2:
+            self.video_studio.redo_video()
+        elif self.document is not None:
+            self.document.redo()
+
+    # ---------------- Layer Control & Combining ----------------
+
+    def _refresh_layers_ui(self):
+        self.layer_control.populate_from_document(self.document)
+
+    def _display_row_to_doc_idx(self, row):
+        if self.document is None:
+            return -1
+        return len(self.document.layers) - 1 - row
+
+    def add_layer(self, role):
+        if self.document is None:
+            return
+        s = STRINGS[self.lang]
+        n = len(self.document.layers)
+        prefix_map = {
+            "normal": s["new_layer_prefix"],
+            "ink": s["default_ink"],
+            "base": s["default_base"],
+            "shadow": s["default_shadow"],
+            "glow": s["default_glow"],
+        }
+        self.document.add_layer(role=role, name=f"{prefix_map.get(role, 'Layer')}_{n}")
+
+    def duplicate_layer(self):
+        if self.document is not None:
+            self.document.duplicate_active()
+
+    def rename_layer(self):
+        if self.document is None or self.document.active_layer() is None:
+            return
+        act = self.document.active_layer()
+        s = STRINGS[self.lang]
+        dlg = QtWidgets.QInputDialog(self)
+        dlg.setWindowTitle(s["rename_title"])
+        dlg.setLabelText(s["rename_label"])
+        dlg.setTextValue(act.name)
+        dlg.setStyleSheet(
+            "QInputDialog { background-color: #1B1E26; color: #E5ECF6; }"
+            "QLabel { color: #DCE3F0; font-size: 11px; }"
+            "QLineEdit { background-color: #12151B; color: #FFFFFF; border: 1px solid #3F76B5; "
+            "border-radius: 4px; padding: 5px; font-size: 12px; }"
+            "QPushButton { background-color: #29313F; color: #E5ECF6; border: 1px solid #3D485C; "
+            "border-radius: 4px; padding: 5px 12px; }"
+        )
+        if dlg.exec_() == QtWidgets.QDialog.Accepted:
+            txt = dlg.textValue().strip()
+            if txt:
+                act.name = txt
+                self._refresh_layers_ui()
+
+    def delete_layer(self):
+        if self.document is not None:
+            self.document.delete_active()
+
+    def toggle_solo_mode(self, enabled):
+        if self.document is None:
+            return
+        self.document.set_solo_mode(enabled)
+        s = STRINGS[self.lang]
+        self.show_toast(s["toast_solo_on"] if enabled else s["toast_solo_off"])
+
+    def select_display_row(self, row):
+        idx = self._display_row_to_doc_idx(row)
+        if self.document is not None and idx >= 0:
+            self.document.set_active_index(idx)
+
+    def toggle_vis_display_row(self, row):
+        idx = self._display_row_to_doc_idx(row)
+        if self.document is not None and 0 <= idx < len(self.document.layers):
+            lyr = self.document.layers[idx]
+            lyr.visible = not lyr.visible
+            if self.document.solo_active:
+                self.document._solo_saved_vis[lyr.uid] = lyr.visible
+            self.document.recomposite_all()
+            self._refresh_layers_ui()
+
+    def set_layer_blend(self, mode_id):
+        if self.document is not None and self.document.active_layer() is not None:
+            self.document.active_layer().blend_mode = mode_id
+            self.document.recomposite_all()
+            self._refresh_layers_ui()
+
+    def set_layer_alpha_lock(self, locked):
+        if self.document is not None and self.document.active_layer() is not None:
+            self.document.active_layer().alpha_locked = bool(locked)
+            self._refresh_layers_ui()
+
+    def set_layer_clip_alpha(self, clip):
+        if self.document is not None and self.document.active_layer() is not None:
+            self.document.active_layer().clip_alpha = bool(clip)
+            self.document.recomposite_all()
+            self._refresh_layers_ui()
+
+    def set_layer_opacity(self, pct):
+        if self.document is not None and self.document.active_layer() is not None:
+            self.document.active_layer().opacity = max(0.0, min(1.0, pct / 100.0))
+            self.document.recomposite_all()
+            self._refresh_layers_ui()
+
+    def move_layer(self, delta):
+        if self.document is not None:
+            self.document.move_active(delta)
+
+    def merge_down(self):
+        if self.document is not None:
+            self.document.merge_down()
+
+    def combine_visible(self):
+        if self.document is None:
+            return
+        s = STRINGS[self.lang]
+        lyr = self.document.combine_visible_to_new_layer(s["combined_layer_name"])
+        self.show_toast(s["toast_combined"] + lyr.name)
+
+    def flatten_all(self):
+        if self.document is None:
+            return
+        s = STRINGS[self.lang]
+        self.document.flatten_all(s["combined_layer_name"])
+        self.show_toast(s["toast_flattened"])
+
+    # ---------------- Manga Finishing Suite, Reference Pinboard & Crash-Safe Auto-Save ----------------
+
+    def toggle_ref_pinboard(self, checked):
+        if checked:
+            self.ref_pinboard.show()
+            self.ref_pinboard.raise_()
+        else:
+            self.ref_pinboard.hide()
+
+    def _on_ref_pin_color_picked(self, qcolor):
+        self.set_foreground_color(qcolor)
+        self.color_panel.set_color(qcolor, emit=False)
+
+    def open_speech_bubble_at(self, doc_pt):
+        if self.document is None:
+            return
+        dlg = MRSpeechBubbleDialog(
+            lang=self.lang,
+            default_color=self.canvas.fg_color.name(),
+            parent=self,
+        )
+        if dlg.exec_() == QtWidgets.QDialog.Accepted:
+            bubble_img = dlg.build_for_canvas(self.document.width, self.document.height, doc_pt)
+            lyr_name = "台词气泡_Bubble" if self.lang == "zh" else "Speech_Bubble"
+            lyr = self.document.add_layer("ink", name=lyr_name)
+            lyr.image = bubble_img
+            self.document.recomposite_all()
+            self._refresh_layers_ui()
+            self.show_toast(STRINGS[self.lang]["toast_manga_layer"] + lyr.name)
+
+    def open_manga_fx_dialog(self):
+        if self.document is None:
+            return
+        dlg = MRMangaFXDialog(
+            lang=self.lang,
+            ink_color=self.canvas.fg_color.name(),
+            parent=self,
+        )
+        if dlg.exec_() == QtWidgets.QDialog.Accepted:
+            fx_img = dlg.build_for_canvas(self.document.width, self.document.height)
+            fx_id = dlg.cmb_fx.currentData()
+            lyr_name = f"MangaFX_{fx_id}"
+            lyr = self.document.add_layer("ink", name=lyr_name)
+            lyr.image = fx_img
+            self.document.recomposite_all()
+            self._refresh_layers_ui()
+            self.show_toast(STRINGS[self.lang]["toast_manga_layer"] + lyr.name)
+
+    def extract_active_lineart(self):
+        if self.document is None:
+            return
+        if self.document.extract_active_lineart_to_alpha(self.canvas.fg_color):
+            self._refresh_layers_ui()
+            self.show_toast(STRINGS[self.lang]["toast_lineart_extracted"])
+
+    def _record_recent_file(self, path):
+        if not path:
+            return
+        norm = os.path.abspath(path)
+        self.recent_files = [norm] + [p for p in self.recent_files if p != norm]
+        self.recent_files = self.recent_files[:8]
+        self.prefs["recent_files"] = self.recent_files
+        save_prefs(self.prefs)
+
+    def _run_silent_autosave(self):
+        try:
+            if self.document is not None and self.document.modified:
+                was_mod = self.document.modified
+                self.autosave.save_canvas_draft(self.document)
+                self.document.modified = was_mod
+            if self.video_studio.clips:
+                self.video_studio.save_mrv_project(self.autosave.video_draft_path)
+        except Exception:
+            pass
+
+    def _populate_recent_menu(self):
+        m = self.top_bar.recent_menu
+        m.clear()
+        s = STRINGS[self.lang]
+        added_any = False
+
+        if self.autosave.has_canvas_draft():
+            m.addAction(s["recent_recover_draw"], lambda: self.recover_autosave_draft("canvas"))
+            added_any = True
+        if self.autosave.has_video_draft():
+            m.addAction(s["recent_recover_vid"], lambda: self.recover_autosave_draft("video"))
+            added_any = True
+
+        valid_recents = [p for p in self.recent_files if os.path.exists(p)]
+        if valid_recents:
+            if added_any:
+                m.addSeparator()
+            for rp in valid_recents:
+                lbl = f"{os.path.basename(rp)}  ({os.path.dirname(rp)})"
+                m.addAction(lbl, lambda p=rp: self._open_recent_path(p))
+            added_any = True
+
+        if not added_any:
+            act = m.addAction(s["recent_empty"])
+            act.setEnabled(False)
+
+    def _open_recent_path(self, path):
+        if not os.path.exists(path):
+            return
+        ext = os.path.splitext(path)[1].lower()
+        if ext == ".mrv":
+            if self.video_studio.load_mrv_project(path):
+                self.top_bar._switch_mode_ui("video")
+                self.show_toast(STRINGS[self.lang]["toast_mrv_loaded"] + os.path.basename(path))
+        else:
+            doc = MRDocument.load_file(path)
+            self._bind_document(doc)
+            self.top_bar._switch_mode_ui("draw")
+
+    def recover_autosave_draft(self, kind):
+        if kind == "canvas" and self.autosave.has_canvas_draft():
+            doc = MRDocument.load_file(self.autosave.canvas_draft_path)
+            doc.file_path = None
+            self._bind_document(doc)
+            self.top_bar._switch_mode_ui("draw")
+            self.show_toast(STRINGS[self.lang]["toast_draft_recovered"])
+        elif kind == "video" and self.autosave.has_video_draft():
+            if self.video_studio.load_mrv_project(self.autosave.video_draft_path):
+                self.top_bar._switch_mode_ui("video")
+                self.show_toast(STRINGS[self.lang]["toast_draft_recovered"])
+
+
+# ---------------- Automated End-to-End Self-Test & Visual Verifier ----------------
+
+def _run_automated_verify(win, splash, verify_dir):
+    report_path = os.path.join(verify_dir, "mr_standalone_verify.json")
+    try:
+        os.makedirs(verify_dir, exist_ok=True)
+
+        # 1. Capture live screenshot of the frameless MR startup splash window
+        QtWidgets.QApplication.processEvents()
+        splash_png = os.path.join(verify_dir, "mr_standalone_splash.png")
+        splash.grab().save(splash_png)
+        splash.close()
+
+        win.show()
+        win.resize(1440, 900)
+        win.canvas.fit_to_view()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(60)
+
+        doc = win.document
+        be = win.canvas.brush_engine
+
+        # 2. Exercise real drawing & rendering brushes across separate layers!
+        # Layer 1 (Base_Color): draw panel sky + character sphere base via Smart Flood Fill + brush
+        ink_lyr = doc.layers[4]
+        glow_lyr = doc.layers[3]
+        shadow_lyr = doc.layers[2]
+        base_lyr = doc.layers[1]
+
+        # Draw crisp manga panel frames & character circle with G-Pen on Lineart layer
+        p_ink = QtGui.QPainter(ink_lyr.image)
+        p_ink.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p_ink.setPen(QtGui.QPen(QtGui.QColor("#141518"), 8))
+        p_ink.drawRect(130, 120, 1240, 740)
+        p_ink.drawRect(130, 920, 960, 1040)
+        p_ink.drawRect(1130, 920, 240, 1040)
+        p_ink.drawEllipse(QtCore.QPointF(610, 1440), 250, 250)
+        p_ink.setBrush(QtGui.QColor("#FFFFFF"))
+        p_ink.setPen(QtGui.QPen(QtGui.QColor("#141518"), 5))
+        p_ink.drawEllipse(980, 175, 310, 410)
+        p_ink.end()
+        doc.recomposite_all()
+
+        # Exercise Smart Anti-Halo Flood Fill inside character circle on Base_Color layer!
+        from .engine import smart_flood_fill
+        smart_flood_fill(doc.composite_image, base_lyr.image, 610, 1440, QtGui.QColor("#F0CBB8"))
+        # Paint gradient sky inside top panel
+        p_base = QtGui.QPainter(base_lyr.image)
+        sky = QtGui.QLinearGradient(130, 120, 130, 860)
+        sky.setColorAt(0.0, QtGui.QColor("#3E629E"))
+        sky.setColorAt(1.0, QtGui.QColor("#BDD3F2"))
+        p_base.fillRect(134, 124, 1232, 732, QtGui.QBrush(sky))
+        p_base.end()
+
+        # Exercise Clip Alpha + Airbrush & Cel-Shade rendering on Shadow_Multiply layer!
+        shadow_lyr.clip_alpha = True
+        be.stamp_segment(
+            "airbrush", shadow_lyr.image,
+            QtCore.QPointF(680, 1520), QtCore.QPointF(760, 1600),
+            0.9, 1.0, 280.0, 0.95, QtGui.QColor("#7E648E"),
+        )
+        # Exercise Glow Highlight Airbrush on Glow_Highlight (Add) layer!
+        be.stamp_segment(
+            "airbrush", glow_lyr.image,
+            QtCore.QPointF(490, 1300), QtCore.QPointF(510, 1320),
+            1.0, 1.0, 210.0, 0.95, QtGui.QColor("#FFE6B8"),
+        )
+
+        # Exercise G-Pen tapered curved lineart strokes inside speech bubble / panel!
+        for seg in range(12):
+            x0 = 260 + seg * 45
+            y0 = 490 + int(35 * __import__("math").sin(seg * 0.45))
+            x1 = 260 + (seg + 1) * 45
+            y1 = 490 + int(35 * __import__("math").sin((seg + 1) * 0.45))
+            pr0 = min(1.0, 0.2 + seg * 0.08)
+            pr1 = min(1.0, 0.2 + (seg + 1) * 0.08)
+            be.stamp_segment(
+                "gpen", ink_lyr.image,
+                QtCore.QPointF(x0, y0), QtCore.QPointF(x1, y1),
+                pr0, pr1, 14.0, 1.0, QtGui.QColor("#141518"),
+            )
+
+        # Exercise + Add Layer separately, draw red emblem, test Solo mode, test Combine Visible, test .mrp Save/Load!
+        extra = doc.add_layer("normal", name="Separate_Emblem")
+        be.stamp_segment(
+            "cel", extra.image,
+            QtCore.QPointF(1250, 1260), QtCore.QPointF(1250, 1260),
+            1.0, 1.0, 115.0, 1.0, QtGui.QColor("#E24B64"),
+        )
+        doc.recomposite_all()
+
+        win.toggle_solo_mode(True)
+        solo_vis = sum(1 for lyr in doc.layers if lyr.visible)
+        win.toggle_solo_mode(False)
+        all_vis = sum(1 for lyr in doc.layers if lyr.visible)
+
+        combined = doc.combine_visible_to_new_layer("Combined_Test")
+        combined_ok = combined is not None and len(doc.layers) == 7
+        doc.undo()  # Test Undo restores cleanly back to 6 layers!
+        undo_ok = len(doc.layers) == 6
+
+        mrp_test = os.path.join(verify_dir, "test_project.mrp")
+        doc.save_project(mrp_test)
+        reloaded = MRDocument.load_file(mrp_test)
+        mrp_ok = len(reloaded.layers) == 6
+
+        win._refresh_layers_ui()
+        win.toast_lbl.hide()
+
+        # Capture Chinese UI
+        win.apply_language("zh")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(60)
+        zh_png = os.path.join(verify_dir, "mr_standalone_zh.png")
+        win.grab().save(zh_png)
+
+        # Capture English Drawing UI
+        win.apply_language("en")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(60)
+        en_png = os.path.join(verify_dir, "mr_standalone_en.png")
+        win.grab().save(en_png)
+
+        # 2.5 Verify Pro Photo Retouching Studio starts completely empty (zero preloaded test photo!),
+        # then test importing from Drawing canvas, Spot Heal, Liquify, Curves, 8-Band HSL, Crop, and Split Compare
+        win.apply_language("zh")
+        win.top_bar._switch_mode_ui("retouch")
+        rs = win.retouch_studio
+        started_clean_empty = not rs.session.has_image()
+        win.send_canvas_to_retouch()
+        rs.canvas.fit_to_view()
+        native_dsp_ok = NATIVE_DSP.lib is not None and started_clean_empty
+
+        # Paint a sharp crimson blemish spot at (610, 495) on the demo portrait cheek, then heal it with Spot Heal!
+        p_blem = QtGui.QPainter(rs.session.base_image)
+        p_blem.setPen(QtCore.Qt.NoPen)
+        p_blem.setBrush(QtGui.QColor(215, 22, 35))
+        p_blem.drawEllipse(QtCore.QPointF(610, 495), 7, 7)
+        p_blem.end()
+        before_blem_r = QtGui.QColor(rs.session.base_image.pixel(610, 495)).red()
+        before_blem_g = QtGui.QColor(rs.session.base_image.pixel(610, 495)).green()
+
+        rs.session.begin_brush_stroke("heal")
+        rs.session.apply_brush_segment("heal", QtCore.QPointF(610, 495), QtCore.QPointF(610, 495), radius=24.0, strength=0.95)
+        rs.session.finish_brush_stroke("heal")
+        after_heal_c = QtGui.QColor(rs.session.base_image.pixel(610, 495))
+        spot_heal_ok = (before_blem_r - before_blem_g > 150) and (after_heal_c.green() > before_blem_g + 80)
+
+        # Exercise Liquify Push (slim right jawline contour) & Liquify Bloat (enlarge right eye on AFTER side) & Dodge highlight
+        rs.session.begin_brush_stroke("liq_push")
+        rs.session.apply_brush_segment("liq_push", QtCore.QPointF(805, 535), QtCore.QPointF(782, 526), radius=58.0, strength=0.85)
+        rs.session.finish_brush_stroke("liq_push")
+
+        rs.session.begin_brush_stroke("liq_bloat")
+        rs.session.apply_brush_segment("liq_bloat", QtCore.QPointF(704, 439), QtCore.QPointF(704, 439), radius=46.0, strength=0.72)
+        rs.session.finish_brush_stroke("liq_bloat")
+
+        rs.session.begin_brush_stroke("dodge")
+        rs.session.apply_brush_segment("dodge", QtCore.QPointF(680, 405), QtCore.QPointF(715, 455), radius=36.0, strength=0.75)
+        rs.session.finish_brush_stroke("dodge")
+
+        # Apply Teal & Orange / Porcelain + Custom S-Curve + 8-Band HSL + Bilateral Skin Smooth + Vignette
+        rs.apply_retouch_preset("teal_orange")
+        rs.session.params.skin_smooth = 48
+        rs.session.params.exposure = 0.16
+        rs.session.params.vibrance = 26
+        rs.session.params.hsl["orange"] = [-3, 18, 24]
+        rs.session.params.curves["rgb"] = [(0.0, 0.02), (0.24, 0.19), (0.76, 0.84), (1.0, 0.99)]
+        rs._sync_inspector_from_params()
+        rs.session.develop(fast_preview=False)
+        hist_ok = sum(rs.session.histogram.get("lum", [])) > 1000
+
+        # Test Crop + Undo/Redo non-destructive restoration
+        orig_w = rs.session.base_image.width()
+        rs.session.crop_image(QtCore.QRect(120, 80, 960, 680))
+        crop_applied = rs.session.base_image.width() == 960
+        rs.undo_retouch()
+        crop_undone = rs.session.base_image.width() == orig_w
+        retouch_crop_undo_ok = bool(crop_applied and crop_undone)
+
+        # Turn ON Split Before/After Wipe at 50% center for compelling visual screenshot!
+        rs.canvas.fit_to_view()
+        rs.btn_split_cmp.setChecked(True)
+        rs.canvas.split_ratio = 0.50
+        rs.tabs.setCurrentIndex(0)
+        win.toast_lbl.hide()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(65)
+        ret_zh_png = os.path.join(verify_dir, "mr_retouch_studio_zh.png")
+        win.grab().save(ret_zh_png)
+
+        # Capture Curves Tab screenshot (Chinese)
+        rs.tabs.setCurrentIndex(1)
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(55)
+        ret_curves_png = os.path.join(verify_dir, "mr_retouch_curves_zh.png")
+        win.grab().save(ret_curves_png)
+
+        # Capture 8-Band HSL Tab screenshot (English)
+        win.apply_language("en")
+        rs.tabs.setCurrentIndex(3)
+        win.toast_lbl.hide()
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(55)
+        ret_en_png = os.path.join(verify_dir, "mr_retouch_studio_en.png")
+        win.grab().save(ret_en_png)
+
+        # Verify exporting retouched PNG & sending retouched image back to Drawing layers (then undo to keep doc clean)
+        ret_export_png = os.path.join(verify_dir, "mr_retouched_out.png")
+        ret_full = rs.session.develop_full_for_export()
+        ret_export_ok = ret_full.save(ret_export_png, "PNG") and os.path.getsize(ret_export_png) > 1000
+        pre_bridge_layers = len(doc.layers)
+        rs.send_back_to_drawing()
+        bridge_draw_ok = len(doc.layers) == pre_bridge_layers + 1
+        doc.undo()
+
+        # 3. Verify Pro Multi-Track NLE Video Studio:
+        #    - Layer-by-Layer Breakdown V1 clips with xfade transitions & Ken Burns motion
+        #    - Lumetri/DaVinci color grading + style filter presets + CAS sharpen
+        #    - V2 Picture-in-Picture separate drawing layer cutout overlay
+        #    - A1/BGM real FFmpeg showwavespic audio waveform + afftdn denoise + R128 loudnorm
+        #    - Styled stroked subtitles + .srt import/export + .mrv project save/load + Video Undo/Redo
+        win.apply_language("zh")
+        win.top_bar._switch_mode_ui("video")
+        win.send_layer_breakdown_to_video()
+
+        # Synthesize a real musical chord WAV file to verify FFmpeg showwavespic waveform & BGM mixing
+        import math
+        import struct
+        import wave
+        bgm_wav = os.path.join(verify_dir, "mr_test_bgm.wav")
+        sr = 22050
+        n_samp = int(sr * 6.0)
+        buf = bytearray()
+        for i in range(n_samp):
+            t = i / sr
+            env = (0.35 + 0.65 * abs(math.sin(t * 3.2))) * min(1.0, (6.0 - t) / 0.8)
+            val = int(
+                12000
+                * env
+                * (0.5 * math.sin(2 * math.pi * 440 * t) + 0.3 * math.sin(2 * math.pi * 554.37 * t) + 0.2 * math.sin(2 * math.pi * 659.25 * t))
+            )
+            buf.extend(struct.pack("<hh", val, val))
+        with wave.open(bgm_wav, "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(bytes(buf))
+
+        vs = win.video_studio
+        vs.set_bgm_file(bgm_wav)
+        waveform_ok = not vs.timeline.canvas.bgm_waveform.isNull()
+
+        if len(vs.clips) >= 3:
+            transitions = ["none", "circleopen", "fadewhite", "slideleft", "fade"]
+            for idx, c in enumerate(vs.clips):
+                c.transition = transitions[idx % len(transitions)] if idx > 0 else "none"
+                c.transition_dur = 0.35
+            vs.clips[0].fade_in = True
+            vs.clips[-1].fade_out = True
+
+            # Apply Porcelain / Anime Vivid + Portrait Skin Smooth + 8-Band HSL + Golden Stroked Subtitle on Clip 2
+            target_idx = min(2, len(vs.clips) - 1)
+            c_hero = vs.clips[target_idx]
+            c_hero.apply_style_preset_values("teal_orange")
+            c_hero.skin_smooth = 46
+            c_hero.exposure = 0.12
+            c_hero.hsl["orange"] = [-3, 20, 24]
+            c_hero.subtitle = "剪辑内直接手绘 + 原生人像磨皮调色联动"
+            c_hero.sub_color = "#FFD84D"
+            c_hero.sub_stroke = 4
+            c_hero.sub_size = 34
+
+            # Exercise IN-VIDEO DIRECT DRAWING (paint glowing crimson + golden G-Pen accent directly onto Clip 2 in Video Monitor!)
+            vs.select_clip(target_idx)
+            paint_img = c_hero.ensure_paint_layer()
+            pw, ph = paint_img.width(), paint_img.height()
+            for seg in range(10):
+                p0 = QtCore.QPointF(pw * (0.18 + seg * 0.06), ph * (0.20 + 0.03 * math.sin(seg * 0.6)))
+                p1 = QtCore.QPointF(pw * (0.18 + (seg + 1) * 0.06), ph * (0.20 + 0.03 * math.sin((seg + 1) * 0.6)))
+                vs.monitor.brush_engine.stamp_segment(
+                    "gpen", paint_img, p0, p1, 0.4 + seg * 0.06, 0.45 + seg * 0.06,
+                    18.0, 1.0, QtGui.QColor("#FF4D5E"),
+                )
+            c_hero.has_paint = True
+            c_hero.flush_paint_overlay_png(vs.engine.work_dir())
+            in_video_draw_ok = c_hero.has_paint_overlay()
+
+            # Exercise IN-VIDEO DIRECT RETOUCH BRUSH (Liquify Push directly on Clip 2 inside Video Studio!)
+            vs._on_in_video_retouch_step(
+                "liq_push", QtCore.QPointF(0.55, 0.68), QtCore.QPointF(0.51, 0.66), 0.08, 0.80, True
+            )
+            vs._on_in_video_retouch_finished()
+            in_video_retouch_ok = os.path.exists(c_hero.source_path)
+
+            # Exercise 3-MODULE CLOSED-LOOP DYNAMIC LINK:
+            # (a) Video -> Draw -> Sync Back to Video Clip (verifying stashed 6-layer main drawing doc is preserved!)
+            vs.select_clip(1)
+            vs.link_active_clip_to_drawing()
+            link_draw_banner_ok = win.link_banner.isVisible() and win.workspace_stack.currentIndex() == 0
+            be.stamp_segment(
+                "gpen", win.document.layers[1].image,
+                QtCore.QPointF(220, 220), QtCore.QPointF(520, 260),
+                0.8, 0.9, 16.0, 1.0, QtGui.QColor("#3CE8FF"),
+            )
+            win.commit_dynamic_link_sync()
+            link_draw_roundtrip_ok = (
+                link_draw_banner_ok
+                and win.workspace_stack.currentIndex() == 2
+                and len(win.document.layers) == 6
+            )
+
+            # (b) Video -> Retouch -> Adjust Spline Curve -> Sync Back to Video Clip!
+            vs.select_clip(target_idx)
+            vs.link_active_clip_to_retouch()
+            link_ret_banner_ok = win.link_banner.isVisible() and win.workspace_stack.currentIndex() == 1
+            rs.session.params.curves["rgb"] = [(0.0, 0.03), (0.25, 0.20), (0.75, 0.84), (1.0, 0.99)]
+            win.commit_dynamic_link_sync()
+            link_ret_roundtrip_ok = (
+                link_ret_banner_ok
+                and win.workspace_stack.currentIndex() == 2
+                and vs.clips[target_idx].has_custom_curves()
+            )
+        else:
+            in_video_draw_ok = False
+            in_video_retouch_ok = False
+            link_draw_roundtrip_ok = False
+            link_ret_roundtrip_ok = False
+
+        # Send Separate_Emblem layer directly onto V2 PiP Overlay Track!
+        doc.set_active_index(len(doc.layers) - 1)
+        vs.seek_global_time(0.6)
+        win.send_active_layer_to_video_pip()
+        if vs.pip_overlays:
+            vs.pip_overlays[0].duration = 4.2
+            vs.pip_overlays[0].scale_pct = 20
+
+        # Test Video Undo / Redo on Razor Split
+        pre_split_n = len(vs.clips)
+        vs.select_clip(0)
+        vs.split_at_playhead()
+        split_ok = len(vs.clips) == pre_split_n + 1
+        vs.undo_video()
+        vid_undo_ok = len(vs.clips) == pre_split_n
+        vs.redo_video()
+        vid_redo_ok = len(vs.clips) == pre_split_n + 1
+        vs.undo_video()
+
+        # Test .srt export & import roundtrip
+        srt_path = os.path.join(verify_dir, "mr_test_subs.srt")
+        srt_exp_ok = vs.export_srt_file(srt_path)
+        srt_matched = vs.import_srt_file(srt_path)
+
+        # Test .mrv project save & reload roundtrip
+        vs.chk_denoise.setChecked(True)
+        vs.chk_loudnorm.setChecked(True)
+        mrv_path = os.path.join(verify_dir, "mr_test_project.mrv")
+        mrv_save_ok = vs.save_mrv_project(mrv_path)
+        mrv_load_ok = vs.load_mrv_project(mrv_path) and len(vs.clips) == pre_split_n and len(vs.pip_overlays) == 1
+
+        # Position playhead inside graded hero clip with V2 PiP active + Safe Grid ON for clean screenshots
+        hero_i = min(2, len(vs.clips) - 1)
+        vs.select_clip(hero_i)
+        vs.seek_global_time(vs._clip_start_time(hero_i) + 0.45)
+        vs.btn_safe_grid.setChecked(True)
+        win.toast_lbl.hide()
+
+        # Screenshot 1: Chinese In-Video DRAWING Mode + Retouch/Color/HSL Inspector visible!
+        vs.set_monitor_canvas_mode("draw")
+        vs.tabs.setCurrentIndex(1)
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(65)
+        vid_zh_png = os.path.join(verify_dir, "mr_video_studio_zh.png")
+        win.grab().save(vid_zh_png)
+
+        # Screenshot 2: Chinese In-Video RETOUCH Mode + Split Before/After Wipe on Video Monitor!
+        vs.set_monitor_canvas_mode("retouch")
+        vs.btn_vmon_split.setChecked(True)
+        vs.monitor.split_ratio = 0.48
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(55)
+        vid_edit_zh_png = os.path.join(verify_dir, "mr_video_studio_edit_zh.png")
+        win.grab().save(vid_edit_zh_png)
+        vs.btn_vmon_split.setChecked(False)
+        vs.set_monitor_canvas_mode("preview")
+
+        # Screenshot 3: English Pro NLE UI
+        win.apply_language("en")
+        vs.tabs.setCurrentIndex(1)
+        win.toast_lbl.hide()
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(55)
+        vid_en_png = os.path.join(verify_dir, "mr_video_studio_en.png")
+        win.grab().save(vid_en_png)
+        win.apply_language("zh")
+
+        # Export full multi-track Pro MP4 (xfade + motion + grading + CAS + V2 PiP + BGM + afftdn + loudnorm)
+        out_mp4 = os.path.join(verify_dir, "mr_pro_multitrack_test.mp4")
+        out_gif = os.path.join(verify_dir, "mr_breakdown_test.gif")
+        for fp in (out_mp4, out_gif):
+            if os.path.exists(fp):
+                os.remove(fp)
+
+        mp4_ok = vs.engine.export_timeline(
+            vs.clips,
+            out_mp4,
+            pip_overlays=vs.pip_overlays,
+            target_w=640,
+            target_h=360,
+            fps=24,
+            bgm_path=bgm_wav,
+            bgm_volume=0.75,
+            audio_denoise=True,
+            audio_loudnorm=True,
+        )
+        gif_ok = vs.engine.export_timeline(
+            vs.clips[:2], out_gif, target_w=480, target_h=270, fps=12
+        )
+        probed_clip = vs.engine.probe_media(out_mp4)
+        probed_clip.trim_in = 0.4
+        probed_clip.trim_out = max(1.4, probed_clip.source_duration - 0.4)
+        out_trim = os.path.join(verify_dir, "mr_lossless_trim.mp4")
+        lossless_ok = vs.engine.lossless_trim_export(probed_clip, out_trim)
+
+        mp4_size_ok = bool(mp4_ok and os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 1000 and probed_clip.has_audio)
+        gif_size_ok = bool(gif_ok and os.path.exists(out_gif) and os.path.getsize(out_gif) > 500)
+        trim_size_ok = bool(lossless_ok and os.path.exists(out_trim) and os.path.getsize(out_trim) > 500)
+
+        # ================= 4-Suite Pro Upgrade Verification =================
+        import shutil as _sh
+        from .async_workers import GLOBAL_FRAME_CACHE
+        from .manga_tools import render_manga_fx_layer, render_manga_speech_bubble
+        extra_tmp = []
+
+        # ---- Suite A: Manga Finishing (halftone brush, lineart extract, speech bubble, focus lines, ref pin) ----
+        win.apply_language("zh")
+        win.top_bar._switch_mode_ui("draw")
+        win.canvas.fit_to_view()
+        tone_lyr = doc.add_layer("normal", name="网点_Tone")
+        be.stamp_segment(
+            "tone", tone_lyr.image,
+            QtCore.QPointF(260, 1480), QtCore.QPointF(980, 1720),
+            1.0, 1.0, 190.0, 0.45, QtGui.QColor("#141518"),
+        )
+        c_on = c_off = 0
+        for yy in range(1560, 1640, 2):
+            for xx in range(580, 660, 2):
+                a_px = QtGui.qAlpha(tone_lyr.image.pixel(xx, yy))
+                if a_px > 128:
+                    c_on += 1
+                elif a_px < 20:
+                    c_off += 1
+        tone_ok = c_on > 20 and c_off > 20
+
+        scan_lyr = doc.add_layer("normal", name="Scan_Lineart")
+        p_sc = QtGui.QPainter(scan_lyr.image)
+        p_sc.fillRect(0, 0, doc.width, doc.height, QtGui.QColor("#FFFFFF"))
+        p_sc.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p_sc.setPen(QtGui.QPen(QtGui.QColor("#101010"), 10))
+        p_sc.drawEllipse(QtCore.QPointF(750, 600), 300, 200)
+        p_sc.end()
+        doc.set_active_index(doc.layers.index(scan_lyr))
+        extract_ok = doc.extract_active_lineart_to_alpha(QtGui.QColor("#141518"))
+        ext_img = doc.active_layer().image
+        lineart_ok = bool(
+            extract_ok
+            and QtGui.qAlpha(ext_img.pixel(30, 30)) < 10
+            and QtGui.qAlpha(ext_img.pixel(1050, 600)) > 200
+        )
+        doc.active_layer().visible = False  # keep screenshot clean
+
+        bubble_img = render_manga_speech_bubble(
+            doc.width, doc.height, QtCore.QPointF(1150, 430),
+            bubble_w=300, bubble_h=430, style="oval", tail_dir="bl",
+            text="决战\n开始！", vertical_text=True, font_size=44,
+        )
+        bub_lyr = doc.add_layer("ink", name="台词气泡_Bubble")
+        bub_lyr.image = bubble_img
+        bubble_ok = (
+            QtGui.qAlpha(bubble_img.pixel(1150, 260)) > 240
+            and QtGui.qAlpha(bubble_img.pixel(20, 20)) == 0
+        )
+
+        fx_img = render_manga_fx_layer(doc.width, doc.height, fx_type="focus", density=150, inner_clear_pct=40)
+        edge_cnt = sum(1 for xx in range(0, doc.width, 6) if QtGui.qAlpha(fx_img.pixel(xx, 12)) > 128)
+        focus_ok = QtGui.qAlpha(fx_img.pixel(doc.width // 2, int(doc.height * 0.48))) < 10 and edge_cnt > 10
+        fx_lyr = doc.add_layer("ink", name="MangaFX_focus")
+        fx_lyr.image = fx_img
+        fx_lyr.opacity = 0.55
+        doc.recomposite_all()
+        win._refresh_layers_ui()
+
+        pin = win.ref_pinboard
+        pin_started_empty = pin.view._img.isNull()
+        ref_q = QtGui.QImage(120, 90, QtGui.QImage.Format_ARGB32)
+        ref_q.fill(QtGui.QColor("#3CA0FF"))
+        pin.view.set_image(ref_q)
+        pin.view.colorPicked.emit(QtGui.QColor.fromRgba(ref_q.pixel(60, 45)))
+        ref_pin_ok = pin_started_empty and win.canvas.fg_color.name().upper() == "#3CA0FF"
+        pin.view.set_image(QtGui.QImage())
+        win.reset_ink_colors()
+
+        win.select_tool("tone")
+        win.toast_lbl.hide()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(60)
+        manga_zh_png = os.path.join(verify_dir, "mr_manga_suite_zh.png")
+        win.grab().save(manga_zh_png)
+        win.apply_language("en")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(55)
+        manga_en_png = os.path.join(verify_dir, "mr_manga_suite_en.png")
+        win.grab().save(manga_en_png)
+        win.apply_language("zh")
+        win.select_tool("gpen")
+
+        # Crash-safe auto-save draft + recent menu
+        doc.modified = True
+        autosave_ok = win.autosave.save_canvas_draft(doc) and win.autosave.has_canvas_draft()
+        win._populate_recent_menu()
+        recent_menu_ok = len(win.top_bar.recent_menu.actions()) >= 1
+        extra_tmp.append(win.autosave.canvas_draft_path)
+        extra_tmp.append(win.autosave.video_draft_path)
+
+        # ---- Suite B: Smart Cutout + Sticker Border, Radial Local Mask, Async Batch Export ----
+        win.top_bar._switch_mode_ui("retouch")
+        rs = win.retouch_studio
+        subj = QtGui.QImage(900, 700, QtGui.QImage.Format_ARGB32)
+        subj.fill(QtGui.QColor("#A8CFF2"))
+        p_s = QtGui.QPainter(subj)
+        p_s.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p_s.setPen(QtCore.Qt.NoPen)
+        p_s.setBrush(QtGui.QColor("#E8875A"))
+        p_s.drawEllipse(QtCore.QPointF(450, 360), 220, 260)
+        p_s.setBrush(QtGui.QColor("#FFFFFF"))
+        p_s.drawEllipse(QtCore.QPointF(450, 330), 60, 40)
+        p_s.end()
+        rs.load_external_image(subj, "Cutout_Test")
+        rs.sld_cut_tol.setValue(40)
+        rs.sld_cut_stroke.setValue(8)
+        rs.cmb_cut_bg.setCurrentIndex(0)
+        rs.apply_smart_cutout_clicked()
+        cb_img = rs.session.base_image
+        st_c = QtGui.QColor.fromRgba(cb_img.pixel(675, 360))
+        cutout_ok = bool(
+            QtGui.qAlpha(cb_img.pixel(10, 10)) == 0
+            and QtGui.qAlpha(cb_img.pixel(450, 420)) > 250
+            and QtGui.qAlpha(cb_img.pixel(450, 330)) > 250
+            and st_c.alpha() > 200 and st_c.red() > 235 and st_c.green() > 235
+        )
+
+        rs.tabs.setCurrentIndex(rs.MASK_TAB_INDEX)
+        rs._set_local_mask_type(2)
+        rs._mask_sliders["mask_exp"][1].setValue(80)
+        rs._mask_sliders["mask_sat"][1].setValue(30)
+        rs.session.develop(fast_preview=False)
+        before_l = QtGui.QColor.fromRgba(rs.session.base_image.pixel(450, 450)).lightness()
+        after_l = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(450, 450)).lightness()
+        local_mask_ok = after_l > before_l + 10
+        rs.canvas.fit_to_view()
+        win.toast_lbl.hide()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(60)
+        ret_cut_zh_png = os.path.join(verify_dir, "mr_retouch_cutmask_zh.png")
+        win.grab().save(ret_cut_zh_png)
+        win.apply_language("en")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(55)
+        ret_cut_en_png = os.path.join(verify_dir, "mr_retouch_cutmask_en.png")
+        win.grab().save(ret_cut_en_png)
+        win.apply_language("zh")
+
+        # ---- Suite B2: 3-Way Color Grading Wheels (1) + Smart Luminosity/Color Masks (3) + PS Selective Color / .cube LUT / User Presets (4) ----
+        from .retouch_engine import (
+            delete_user_retouch_preset,
+            export_params_as_cube_lut,
+            save_user_retouch_preset,
+        )
+
+        # Build a rich gradient + sky + warm portrait circle test canvas (never saved/left behind!)
+        scene = QtGui.QImage(960, 720, QtGui.QImage.Format_ARGB32)
+        p_sc2 = QtGui.QPainter(scene)
+        p_sc2.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        bg_grad = QtGui.QLinearGradient(0, 0, 960, 720)
+        bg_grad.setColorAt(0.0, QtGui.QColor(46, 134, 224))   # Crisp blue sky top-left
+        bg_grad.setColorAt(0.55, QtGui.QColor(115, 118, 124)) # Neutral midtone gray
+        bg_grad.setColorAt(1.0, QtGui.QColor(28, 30, 34))     # Deep dark shadow bottom-right
+        p_sc2.fillRect(0, 0, 960, 720, QtGui.QBrush(bg_grad))
+        # Bright highlight cloud bar at top-right + warm yellowish portrait sphere in center
+        p_sc2.setPen(QtCore.Qt.NoPen)
+        p_sc2.setBrush(QtGui.QColor(232, 234, 238))
+        p_sc2.drawRoundedRect(620, 44, 280, 120, 40, 40)
+        p_sc2.setBrush(QtGui.QColor(236, 198, 122))
+        p_sc2.drawEllipse(QtCore.QPointF(480, 390), 175, 195)
+        p_sc2.end()
+
+        rs.btn_split_cmp.setChecked(True)
+        rs.canvas.split_ratio = 0.46
+        rs.load_external_image(scene, "Pro_Grade_Verify")
+
+        # (1) Test 3-Way Color Grading Wheels: Cool Teal Shadows + Warm Amber Highlights
+        rs.session.params.reset()
+        rs._on_grading_wheel_changed("shadows", 198.0, 0.78, True)
+        rs._on_grading_wheel_changed("highlights", 32.0, 0.76, True)
+        rs._on_wheel_lum_changed("shadows", -6)
+        rs._on_wheel_lum_changed("highlights", 6)
+        rs.session.develop(fast_preview=False)
+        sh_px = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(900, 680))
+        hi_px = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(760, 100))
+        wheels_3way_ok = bool((sh_px.blue() > sh_px.red() + 14) and (hi_px.red() > hi_px.blue() + 14))
+
+        # (4a) Test Photoshop 9-Band Selective Color CMYK: remove yellow cast (-80% Yellow on Yellows band)
+        before_yel_b = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(480, 390)).blue()
+        rs._select_selective_band("yellows")
+        rs._sel_cmyk_sliders[2][1].setValue(-80)   # Yellow -80% -> boosts Blue (de-yellows warm skin!)
+        rs._sel_cmyk_sliders[0][1].setValue(-18)   # Cyan -18%
+        rs.session.develop(fast_preview=False)
+        after_yel_b = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(480, 390)).blue()
+        selective_color_ok = bool(after_yel_b > before_yel_b + 18)
+
+        # Capture Tab 2 (分级 / Grade: 3-Way Color Wheels + PS Selective Color CMYK) in ZH & EN!
+        rs.tabs.setCurrentIndex(2)
+        rs._sync_inspector_from_params()
+        win.toast_lbl.hide()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(60)
+        ret_grade_zh_png = os.path.join(verify_dir, "mr_retouch_grading_zh.png")
+        win.grab().save(ret_grade_zh_png)
+        win.apply_language("en")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(55)
+        ret_grade_en_png = os.path.join(verify_dir, "mr_retouch_grading_en.png")
+        win.grab().save(ret_grade_en_png)
+        win.apply_language("zh")
+
+        # (4b) Test exporting current grade to standard 17^3 .cube 3D LUT, resetting params, and loading the .cube 3D LUT!
+        cube_test_p = os.path.join(verify_dir, "mr_test_cinema_grade.cube")
+        extra_tmp.append(cube_test_p)
+        cube_exp_ok = export_params_as_cube_lut(rs.session.params, cube_test_p, lut_size=17, title="MR_Verify_LUT")
+        ref_graded_px = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(480, 390))
+        rs.session.params.reset()
+        rs.session.develop(fast_preview=False)
+        ungraded_px = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(480, 390))
+        cube_load_ok = rs.load_cube_lut_path(cube_test_p)
+        lut_applied_px = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(480, 390))
+        cube_lut_ok = bool(
+            cube_exp_ok
+            and cube_load_ok
+            and abs(lut_applied_px.blue() - ref_graded_px.blue()) <= 10
+            and abs(lut_applied_px.blue() - ungraded_px.blue()) >= 15
+        )
+
+        # (4c) Test Custom User Preset Save -> Apply -> Clean Delete (leaving zero test preset behind)
+        rs.apply_retouch_preset("teal_orange")
+        saved_entry = save_user_retouch_preset("__MR_Verify_Temp__", rs.session.params)
+        rs._refresh_user_presets_combo()
+        rs.session.params.reset()
+        u_idx = rs.cmb_user_preset.findData(saved_entry["id"])
+        if u_idx >= 0:
+            rs.cmb_user_preset.setCurrentIndex(u_idx)
+            rs._on_user_preset_selected(u_idx)
+        user_preset_applied = rs.session.params.has_any_color_wheels() and rs.session.params.contrast == 20
+        user_preset_deleted = delete_user_retouch_preset(saved_entry["id"])
+        rs._refresh_user_presets_combo()
+        user_preset_ok = bool(user_preset_applied and user_preset_deleted)
+
+        # (3a) Test Luminosity Range Mask (mask_type == 3: Highlights 65..100 darkened by -1.2 EV while dark shadows stay unchanged)
+        rs.session.params.reset()
+        rs.tabs.setCurrentIndex(rs.MASK_TAB_INDEX)
+        rs._set_local_mask_type(3)
+        rs._apply_luma_mask_preset(68, 100)
+        base_hi_l = QtGui.QColor.fromRgba(rs.session.base_image.pixel(760, 100)).lightness()
+        base_sh_l = QtGui.QColor.fromRgba(rs.session.base_image.pixel(900, 680)).lightness()
+        rs._mask_sliders["mask_exp"][1].setValue(-120)
+        rs.session.develop(fast_preview=False)
+        lum_hi_l = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(760, 100)).lightness()
+        lum_sh_l = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(900, 680)).lightness()
+        luma_mask_ok = bool((base_hi_l - lum_hi_l > 35) and abs(base_sh_l - lum_sh_l) <= 3)
+
+        # (3b) Test Smart Eyedropper Color Range Mask (mask_type == 4): sample sky blue (80, 80), shift sky Hue +95°, keep skin untouched!
+        rs.session.params.reset()
+        sky_rgb = rs.canvas._sample_base_rgb_at(QtCore.QPointF(80, 80))
+        rs._on_canvas_mask_color_sampled(*sky_rgb)
+        rs._mask_sliders["mask_color_tol"][1].setValue(36)
+        rs._mask_sliders["mask_hue"][1].setValue(95)
+        rs._mask_sliders["mask_sat"][1].setValue(35)
+        rs.session.develop(fast_preview=False)
+        sky_before = QtGui.QColor.fromRgba(rs.session.base_image.pixel(80, 80))
+        sky_after = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(80, 80))
+        skin_before = QtGui.QColor.fromRgba(rs.session.base_image.pixel(480, 390))
+        skin_after = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(480, 390))
+        color_range_mask_ok = bool(
+            abs(sky_after.red() - sky_before.red()) > 45
+            and abs(skin_after.red() - skin_before.red()) <= 3
+            and abs(skin_after.blue() - skin_before.blue()) <= 3
+        )
+
+        # (3c) Test Ruby-Red Mask Selection Preview ON screen vs Clean Export OFF screen!
+        rs.chk_mask_show.setChecked(True)
+        prev_sky_r = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(80, 80)).red()
+        clean_export_img = rs.session.develop_full_for_export()
+        exp_sky_r = QtGui.QColor.fromRgba(clean_export_img.pixel(80, 80)).red()
+        red_mask_preview_ok = bool(prev_sky_r > 185 and prev_sky_r != exp_sky_r)
+
+        win.toast_lbl.hide()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(60)
+        ret_smartmask_zh_png = os.path.join(verify_dir, "mr_retouch_smartmask_zh.png")
+        win.grab().save(ret_smartmask_zh_png)
+        rs.chk_mask_show.setChecked(False)
+        rs.btn_split_cmp.setChecked(False)
+
+        # ---- Suite B3: 4 Real-World Darkroom Upgrades ----
+        # (1) Hand-Painted Brush Mask (mask_type=5) + Local Clarity / Sharpen / Bokeh Blur
+        # (2) 1:1 (100%) Pixel-Zoom Toggle + Highlight/Shadow Clipping Warning (Preview-Only)
+        # (3) 3 Live A/B/C Look Snapshots + One-Click Histogram Auto Light/WB Balance
+        # (4) Native C 2x Edge-Directed Lanczos-3 HD Upscale Export
+        tex_img = QtGui.QImage(640, 480, QtGui.QImage.Format_ARGB32)
+        tex_img.fill(QtGui.QColor(110, 118, 126))
+        p_tx = QtGui.QPainter(tex_img)
+        # Fine alternating vertical stripes across both halves for sharpen/bokeh verification
+        for sx in range(0, 640, 4):
+            p_tx.fillRect(sx, 80, 2, 320, QtGui.QColor(156, 162, 168))
+        # Pure highlight clipping patch top-left & dead-black patch bottom-left
+        p_tx.fillRect(20, 20, 44, 44, QtGui.QColor(255, 255, 255))
+        p_tx.fillRect(20, 416, 44, 44, QtGui.QColor(0, 0, 0))
+        p_tx.end()
+
+        rs.load_external_image(tex_img, "Darkroom_V5_Verify")
+        rs.tabs.setCurrentIndex(rs.MASK_TAB_INDEX)
+        rs._set_local_mask_type(5)
+        rs.chk_mask_show.setChecked(False)
+        rs.session.paint_brush_mask_segment(
+            QtCore.QPointF(480, 140), QtCore.QPointF(480, 340), radius=120.0, erase=False, feather=0.45
+        )
+        rs._mask_sliders["mask_exp"][1].setValue(55)
+        rs._mask_sliders["mask_clarity"][1].setValue(50)
+        rs._mask_sliders["mask_sharpen"][1].setValue(85)
+        rs.session.develop(fast_preview=False)
+        b_left = QtGui.QColor.fromRgba(rs.session.base_image.pixel(160, 240))
+        d_left = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(160, 240))
+        b_right = QtGui.QColor.fromRgba(rs.session.base_image.pixel(480, 240))
+        d_right = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(480, 240))
+        brush_mask_sharpen_ok = bool(
+            abs(d_left.red() - b_left.red()) <= 1
+            and (d_right.red() - b_right.red()) > 22
+        )
+
+        # Invert brush mask + Local Bokeh Blur on unmasked left half
+        rs._mask_sliders["mask_exp"][1].setValue(0)
+        rs._mask_sliders["mask_clarity"][1].setValue(0)
+        rs._mask_sliders["mask_sharpen"][1].setValue(0)
+        rs.chk_mask_inv.setChecked(True)
+        rs._mask_sliders["mask_blur"][1].setValue(90)
+        rs.session.develop(fast_preview=False)
+        left_stripe_diff_before = abs(
+            QtGui.QColor.fromRgba(rs.session.base_image.pixel(160, 240)).red()
+            - QtGui.QColor.fromRgba(rs.session.base_image.pixel(162, 240)).red()
+        )
+        left_stripe_diff_after = abs(
+            QtGui.QColor.fromRgba(rs.session.developed_image.pixel(160, 240)).red()
+            - QtGui.QColor.fromRgba(rs.session.developed_image.pixel(162, 240)).red()
+        )
+        right_stripe_diff_after = abs(
+            QtGui.QColor.fromRgba(rs.session.developed_image.pixel(480, 240)).red()
+            - QtGui.QColor.fromRgba(rs.session.developed_image.pixel(482, 240)).red()
+        )
+        brush_mask_bokeh_ok = bool(
+            left_stripe_diff_after < left_stripe_diff_before - 12
+            and right_stripe_diff_after >= left_stripe_diff_before - 2
+        )
+        brush_mask_local_ok = bool(brush_mask_sharpen_ok and brush_mask_bokeh_ok)
+
+        # (2) 1:1 (100%) Pixel-Zoom Toggle + Highlight/Shadow Clipping Warning (Preview-Only)
+        rs.session.params.reset()
+        rs.session.develop(fast_preview=False)
+        rs.canvas.fit_to_view()
+        rs.canvas.toggle_100_percent()
+        zoom_100_ok = bool(abs(rs.canvas.zoom - 1.0) < 0.01 and rs.btn_zoom_100.isChecked())
+        rs.canvas.toggle_100_percent()
+        zoom_fit_back_ok = bool(not rs.btn_zoom_100.isChecked())
+
+        rs.btn_clip_warn.setChecked(True)
+        cw_hi = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(36, 36))
+        cw_lo = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(36, 432))
+        clean_no_clip = rs.session.develop_full_for_export(upscale_2x=False)
+        ex_hi = QtGui.QColor.fromRgba(clean_no_clip.pixel(36, 36))
+        ex_lo = QtGui.QColor.fromRgba(clean_no_clip.pixel(36, 432))
+        clip_warn_ok = bool(
+            cw_hi.red() == 255 and cw_hi.blue() < 150
+            and cw_lo.blue() > 200 and cw_lo.red() < 60
+            and ex_hi.red() == 255 and ex_hi.green() == 255 and ex_hi.blue() == 255
+            and ex_lo.red() == 0 and ex_lo.green() == 0 and ex_lo.blue() == 0
+        )
+        rs.btn_clip_warn.setChecked(False)
+        zoom_and_clip_ok = bool(zoom_100_ok and zoom_fit_back_ok and clip_warn_ok)
+
+        # (4) Native C 2x Edge-Directed Lanczos-3 HD Upscale Export
+        up2_img = rs.session.develop_full_for_export(upscale_2x=True)
+        upscale_2x_ok = bool(
+            up2_img.width() == 1280
+            and up2_img.height() == 960
+            and QtGui.QColor.fromRgba(up2_img.pixel(72, 72)).red() > 245
+            and QtGui.QColor.fromRgba(up2_img.pixel(72, 864)).blue() < 10
+        )
+
+        # (3) Histogram Auto Light/WB Balance + 3 Live A/B/C Look Snapshots
+        dark_img = QtGui.QImage(480, 360, QtGui.QImage.Format_ARGB32)
+        dark_img.fill(QtGui.QColor(42, 48, 60))
+        rs.load_external_image(dark_img, "Dark_AutoLight_Test")
+        rs.auto_balance_light_clicked()
+        auto_lifted_px = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(240, 180))
+        auto_light_ok = bool(
+            rs.session.params.exposure > 0.30
+            and rs.session.params.shadows >= 12
+            and auto_lifted_px.lightness() > 78
+        )
+
+        rs.session.params.temp = 26
+        rs.session.params.contrast = 22
+        rs._save_look_snapshot("A")
+        rs.session.params.temp = -34
+        rs.session.params.contrast = -12
+        rs._save_look_snapshot("B")
+        rs._on_snapshot_slot_clicked("A")
+        snap_a_ok = bool(rs.session.params.temp == 26 and rs.session.params.contrast == 22)
+        rs._on_snapshot_slot_clicked("B")
+        snap_b_ok = bool(rs.session.params.temp == -34 and rs.session.params.contrast == -12)
+        snaps_and_auto_ok = bool(auto_light_ok and snap_a_ok and snap_b_ok)
+
+        # Capture Bilingual Screenshots of the Upgraded Darkroom UI (Auto Light, Snapshots A/B, Brush Mask, 1:1, Clipping, 2x Export)
+        rs.load_external_image(scene, "Darkroom_V5_UI")
+        rs.auto_balance_light_clicked()
+        rs._save_look_snapshot("A")
+        rs.apply_retouch_preset("fuji_chrome")
+        rs._save_look_snapshot("B")
+        rs.tabs.setCurrentIndex(rs.MASK_TAB_INDEX)
+        rs._set_local_mask_type(5)
+        rs.session.paint_brush_mask_segment(
+            QtCore.QPointF(480, 390), QtCore.QPointF(480, 390), radius=155.0, erase=False, feather=0.55
+        )
+        rs._mask_sliders["mask_clarity"][1].setValue(38)
+        rs._mask_sliders["mask_sharpen"][1].setValue(65)
+        rs.chk_export_2x.setChecked(True)
+        rs._sync_inspector_from_params()
+        rs.session.develop(fast_preview=False)
+        rs.canvas.fit_to_view()
+        win.toast_lbl.hide()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(60)
+        ret_brushmask_zh_png = os.path.join(verify_dir, "mr_retouch_brushmask_zh.png")
+        win.grab().save(ret_brushmask_zh_png)
+        win.apply_language("en")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(55)
+        ret_brushmask_en_png = os.path.join(verify_dir, "mr_retouch_brushmask_en.png")
+        win.grab().save(ret_brushmask_en_png)
+        win.apply_language("zh")
+        rs.chk_export_2x.setChecked(False)
+        rs._set_mask_brush_paint_mode(None)
+        rs.chk_mask_show.setChecked(False)
+
+        batch_in = []
+        for bi, colr in enumerate(("#D98A6A", "#6A9AD9")):
+            bq = QtGui.QImage(320, 240, QtGui.QImage.Format_RGB32)
+            bq.fill(QtGui.QColor(colr))
+            bp = os.path.join(verify_dir, f"mr_batch_src_{bi}.jpg")
+            bq.save(bp, "JPG", 92)
+            batch_in.append(bp)
+            extra_tmp.append(bp)
+        batch_out = os.path.join(verify_dir, "mr_batch_out")
+        rs.apply_retouch_preset("airy_jp")
+        bw_th = rs.start_batch_export(batch_in, batch_out, ".jpg")
+        bw_th.wait(30000)
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(30)
+        batch_ok = os.path.isdir(batch_out) and len([f for f in os.listdir(batch_out) if f.endswith("_MR.jpg")]) == 2
+        _sh.rmtree(batch_out, ignore_errors=True)
+        rs.session.clear_image()
+        rs._sync_inspector_from_params()
+        rs.tabs.setCurrentIndex(0)
+
+        # ---- Suite C: LRU frame cache, Onion-Skin cels, V2 keyframes, async non-blocking export ----
+        win.top_bar._switch_mode_ui("video")
+        c0 = vs.clips[0]
+        vs.engine.extract_frame_qimage(c0.source_path, 0.0, max_w=960)
+        lru_ok = GLOBAL_FRAME_CACHE.get(c0.source_path, 0.0, 960) is not None
+
+        vs.select_clip(0)
+        vs.set_monitor_canvas_mode("draw")
+        vs.btn_onion.setChecked(True)
+        c0 = vs.active_clip()
+        n_draw = min(5, c0.anim_cel_total())
+        for k in range(n_draw):
+            vs.go_to_anim_cel(k)
+            cel = c0.ensure_anim_cel(vs.monitor.cel_idx)
+            cw_, ch_ = cel.width(), cel.height()
+            cx_ = cw_ * (0.22 + 0.14 * k)
+            cy_ = ch_ * (0.30 + 0.05 * math.sin(k * 1.3))
+            vs.monitor.brush_engine.stamp_segment(
+                "cel", cel, QtCore.QPointF(cx_, cy_), QtCore.QPointF(cx_ + cw_ * 0.05, cy_ + ch_ * 0.03),
+                1.0, 1.0, max(18.0, cw_ * 0.06), 1.0, QtGui.QColor("#FFD84D"),
+            )
+        vs.go_to_anim_cel(2)
+        vs.step_anim_cel(1)
+        step_ok = vs.monitor.cel_idx == 3
+        vs.step_anim_cel(-1)
+        onion_ok = bool(len(c0.anim_cels) >= n_draw and step_ok and vs.monitor.cel_idx == 2 and c0.has_anim_cels())
+
+        if vs.pip_overlays:
+            vs.pip_overlays[0].keyframe_anim = "zoom_pop"
+            kf2 = vs.pip_overlays[0].clone()
+            kf2.uid = "kf2"
+            kf2.position = "tl"
+            kf2.start_time = 0.3
+            kf2.keyframe_anim = "talk_bounce"
+            vs.pip_overlays.append(kf2)
+        vs.select_pip(0)
+        vs.tabs.setCurrentIndex(0)
+        win.toast_lbl.hide()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(60)
+        vid_onion_zh_png = os.path.join(verify_dir, "mr_video_onion_zh.png")
+        win.grab().save(vid_onion_zh_png)
+        win.apply_language("en")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(55)
+        vid_onion_en_png = os.path.join(verify_dir, "mr_video_onion_en.png")
+        win.grab().save(vid_onion_en_png)
+        win.apply_language("zh")
+
+        # Mrv roundtrip of onion cels + keyframe anim
+        mrv2 = os.path.join(verify_dir, "mr_test_onion.mrv")
+        extra_tmp.append(mrv2)
+        vs.save_mrv_project(mrv2)
+        with open(mrv2, "r", encoding="utf-8") as f_m:
+            mrv_d = json.load(f_m)
+        mrv_onion_ok = bool(
+            len(mrv_d["clips"][0].get("anim_cel_paths", {})) >= n_draw
+            and mrv_d["pip_overlays"][0].get("keyframe_anim") == "zoom_pop"
+        )
+
+        vs.set_monitor_canvas_mode("preview")
+        vs.cmb_res.setCurrentIndex(2)
+        vs.cmb_fps.setCurrentIndex(0)
+        async_mp4 = os.path.join(verify_dir, "mr_async_onion_keyframe.mp4")
+        extra_tmp.append(async_mp4)
+        if os.path.exists(async_mp4):
+            os.remove(async_mp4)
+        ex_th = vs._run_export(async_mp4)
+        ui_ticks = 0
+        while ex_th is not None and ex_th.isRunning() and ui_ticks < 4000:
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(40)
+            ui_ticks += 1
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(20)
+        async_export_ok = bool(
+            ui_ticks > 3 and os.path.exists(async_mp4) and os.path.getsize(async_mp4) > 2000
+            and vs.btn_export_master.isEnabled()
+        )
+        keyframe_pip_ok = bool(vs.engine.last_pip_stage_ok)
+        pip_err = getattr(vs.engine, "last_pip_stage_error", "") if not keyframe_pip_ok else ""
+        win.toast_lbl.hide()
+
+        # Clean up temporary test media files automatically so zero test media clutter remains!
+        rs.session.clear_image()
+        for tmp_f in (out_mp4, out_gif, out_trim, bgm_wav, srt_path, mrv_path, mrp_test, ret_export_png, *extra_tmp):
+            try:
+                if os.path.exists(tmp_f):
+                    os.remove(tmp_f)
+            except OSError:
+                pass
+
+        # Audit EVERY loaded DLL in this live MR.exe process via Win32 PSAPI to guarantee 100% standalone portability!
+        loaded_dlls = []
+        krita_dlls_loaded = []
+        try:
+            k32 = ctypes.windll.kernel32
+            psapi = ctypes.windll.psapi
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            psapi.EnumProcessModules.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]
+            psapi.EnumProcessModules.restype = ctypes.c_int
+            psapi.GetModuleFileNameExW.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint32]
+            psapi.GetModuleFileNameExW.restype = ctypes.c_uint32
+            hproc = k32.GetCurrentProcess()
+            arr = (ctypes.c_void_p * 512)()
+            needed_b = ctypes.c_uint32(0)
+            if psapi.EnumProcessModules(hproc, ctypes.byref(arr), ctypes.sizeof(arr), ctypes.byref(needed_b)):
+                cnt_m = min(512, needed_b.value // ctypes.sizeof(ctypes.c_void_p))
+                buf = ctypes.create_unicode_buffer(1024)
+                for mi in range(cnt_m):
+                    if psapi.GetModuleFileNameExW(hproc, ctypes.c_void_p(arr[mi]), buf, 1024):
+                        mp = buf.value
+                        loaded_dlls.append(mp)
+                        if "krita" in mp.lower():
+                            krita_dlls_loaded.append(mp)
+        except Exception:
+            pass
+        app_root_norm = os.path.normcase(os.path.abspath(win.app_dir))
+        py_in_bundle = any("python313.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
+        qt_in_bundle = any("qt5core.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
+        dsp_in_bundle = any("mr_retouch_dsp_v5.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
+        from .video_engine import FFMPEG_BIN, FFPROBE_BIN
+        ffmpeg_in_bundle = (
+            os.path.normcase(os.path.abspath(FFMPEG_BIN)).startswith(app_root_norm)
+            and os.path.normcase(os.path.abspath(FFPROBE_BIN)).startswith(app_root_norm)
+            and os.path.exists(FFMPEG_BIN)
+            and os.path.exists(FFPROBE_BIN)
+        )
+        standalone_portable_ok = bool(
+            len(krita_dlls_loaded) == 0
+            and py_in_bundle
+            and qt_in_bundle
+            and dsp_in_bundle
+            and ffmpeg_in_bundle
+        )
+
+        with open(report_path, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "ok": True,
+                    "exe_process": os.path.basename(sys.executable),
+                    "krita_loaded": "krita" in sys.modules,
+                    "standalone_zero_krita_dlls_ok": standalone_portable_ok,
+                    "krita_dlls_loaded": krita_dlls_loaded,
+                    "runtime_py_bundled": py_in_bundle,
+                    "runtime_qt_bundled": qt_in_bundle,
+                    "runtime_dsp_v5_bundled": dsp_in_bundle,
+                    "runtime_ffmpeg_bundled": ffmpeg_in_bundle,
+                    "solo_vis": solo_vis,
+                    "all_vis": all_vis,
+                    "combined_ok": combined_ok,
+                    "undo_ok": undo_ok,
+                    "mrp_roundtrip_ok": mrp_ok,
+                    "native_retouch_dsp_loaded": native_dsp_ok,
+                    "retouch_spot_heal_ok": spot_heal_ok,
+                    "retouch_histogram_ok": hist_ok,
+                    "retouch_crop_undo_ok": retouch_crop_undo_ok,
+                    "retouch_export_ok": ret_export_ok,
+                    "retouch_to_draw_bridge_ok": bridge_draw_ok,
+                    "in_video_draw_ok": in_video_draw_ok,
+                    "in_video_retouch_ok": in_video_retouch_ok,
+                    "dynamic_link_draw_roundtrip_ok": link_draw_roundtrip_ok,
+                    "dynamic_link_retouch_roundtrip_ok": link_ret_roundtrip_ok,
+                    "retouch_ui_zh_saved": os.path.exists(ret_zh_png),
+                    "retouch_curves_saved": os.path.exists(ret_curves_png),
+                    "retouch_ui_en_saved": os.path.exists(ret_en_png),
+                    "video_clips_count": len(vs.clips),
+                    "pip_overlays_count": len(vs.pip_overlays),
+                    "waveform_generated": waveform_ok,
+                    "video_split_undo_redo_ok": bool(split_ok and vid_undo_ok and vid_redo_ok),
+                    "srt_roundtrip_ok": bool(srt_exp_ok and srt_matched >= 1),
+                    "mrv_roundtrip_ok": bool(mrv_save_ok and mrv_load_ok),
+                    "mp4_pro_multitrack_ok": mp4_size_ok,
+                    "gif_export_ok": gif_size_ok,
+                    "lossless_trim_ok": trim_size_ok,
+                    "splash_saved": os.path.exists(splash_png),
+                    "zh_saved": os.path.exists(zh_png),
+                    "en_saved": os.path.exists(en_png),
+                    "video_ui_zh_saved": os.path.exists(vid_zh_png),
+                    "video_ui_edit_saved": os.path.exists(vid_edit_zh_png),
+                    "video_ui_en_saved": os.path.exists(vid_en_png),
+                    "manga_halftone_tone_brush_ok": tone_ok,
+                    "manga_lineart_extract_ok": lineart_ok,
+                    "manga_speech_bubble_ok": bubble_ok,
+                    "manga_focus_lines_ok": focus_ok,
+                    "ref_pinboard_empty_and_eyedropper_ok": ref_pin_ok,
+                    "autosave_draft_ok": bool(autosave_ok),
+                    "recent_menu_ok": recent_menu_ok,
+                    "retouch_smart_cutout_sticker_ok": cutout_ok,
+                    "retouch_radial_local_mask_ok": local_mask_ok,
+                    "retouch_3way_color_wheels_ok": wheels_3way_ok,
+                    "retouch_ps_selective_color_ok": selective_color_ok,
+                    "retouch_cube_3d_lut_roundtrip_ok": cube_lut_ok,
+                    "retouch_user_preset_save_load_del_ok": user_preset_ok,
+                    "retouch_luminosity_range_mask_ok": luma_mask_ok,
+                    "retouch_eyedropper_color_range_mask_ok": color_range_mask_ok,
+                    "retouch_red_mask_preview_clean_export_ok": red_mask_preview_ok,
+                    "retouch_brush_mask_local_sharpen_bokeh_ok": brush_mask_local_ok,
+                    "retouch_100pct_zoom_and_clipping_warn_ok": zoom_and_clip_ok,
+                    "retouch_snapshots_and_auto_light_ok": snaps_and_auto_ok,
+                    "retouch_2x_hd_upscale_ok": upscale_2x_ok,
+                    "retouch_brushmask_screenshots_saved": os.path.exists(ret_brushmask_zh_png) and os.path.exists(ret_brushmask_en_png),
+                    "retouch_grading_screenshots_saved": os.path.exists(ret_grade_zh_png) and os.path.exists(ret_grade_en_png),
+                    "retouch_smartmask_screenshot_saved": os.path.exists(ret_smartmask_zh_png),
+                    "retouch_async_batch_export_ok": batch_ok,
+                    "video_lru_frame_cache_ok": lru_ok,
+                    "video_onion_skin_cels_ok": onion_ok,
+                    "video_mrv_onion_keyframe_roundtrip_ok": mrv_onion_ok,
+                    "video_async_nonblocking_export_ok": async_export_ok,
+                    "video_async_ui_ticks": ui_ticks,
+                    "video_keyframe_pip_stage_ok": keyframe_pip_ok,
+                    "video_keyframe_pip_error": pip_err,
+                    "manga_ui_zh_saved": os.path.exists(manga_zh_png),
+                    "manga_ui_en_saved": os.path.exists(manga_en_png),
+                    "retouch_cutmask_saved": os.path.exists(ret_cut_zh_png) and os.path.exists(ret_cut_en_png),
+                    "video_onion_saved": os.path.exists(vid_onion_zh_png) and os.path.exists(vid_onion_en_png),
+                },
+                f,
+                indent=2,
+            )
+        win.close()
+        QtCore.QTimer.singleShot(50, QtWidgets.QApplication.instance().quit)
+    except Exception as e:
+        with open(report_path, "w", encoding="utf-8") as f:
+            json.dump({"ok": False, "error": str(e), "traceback": traceback.format_exc()}, f, indent=2)
+        QtWidgets.QApplication.instance().quit()
+
+
+def _run_retouch_job(win, splash, job_path):
+    """Drives MR's real Retouch Studio & native C v3 DSP from a JSON recipe, exporting full-res output & split compare."""
+    report_path = job_path + ".result.json"
+    try:
+        with open(job_path, "r", encoding="utf-8") as f:
+            job = json.load(f)
+        splash.close()
+        win.show()
+        win.resize(1440, 900)
+        win.apply_language("zh")
+        win.top_bar._switch_mode_ui("retouch")
+        rs = win.retouch_studio
+
+        in_img = QtGui.QImage(job["input_path"])
+        if in_img.isNull():
+            raise RuntimeError(f"Failed to load input image: {job['input_path']}")
+        rs.load_external_image(in_img, os.path.basename(job["input_path"]))
+
+        # Optional local retouch strokes (e.g., Spot Heal stray specks)
+        for st in job.get("brush_strokes", []):
+            tool = st["tool"]
+            p0 = QtCore.QPointF(*st["p0"])
+            p1 = QtCore.QPointF(*st["p1"])
+            rs.session.begin_brush_stroke(tool)
+            rs.session.apply_brush_segment(
+                tool, p0, p1, radius=float(st.get("radius", 32.0)), strength=float(st.get("strength", 0.92))
+            )
+            rs.session.finish_brush_stroke(tool)
+
+        # Apply full parametric recipe (Light, Curves, 3-Way Wheels, PS Selective Color, HSL, FX, Local Mask)
+        p = rs.session.params
+        p.load_from_dict(job.get("params", {}))
+        for m_attr in (
+            "mask_type", "mask_p0", "mask_p1", "mask_lum_min", "mask_lum_max",
+            "mask_color_rgb", "mask_color_tol", "mask_feather", "mask_invert",
+            "mask_exp", "mask_cont", "mask_sat", "mask_temp", "mask_hue",
+            "mask_clarity", "mask_sharpen", "mask_blur",
+        ):
+            if m_attr in job.get("params", {}):
+                val = job["params"][m_attr]
+                setattr(p, m_attr, tuple(val) if isinstance(val, list) else val)
+
+        rs._sync_inspector_from_params()
+        rs.session.develop(fast_preview=False)
+
+        # Export full-resolution lossless PNG & 98% JPG
+        full_out = rs.session.develop_full_for_export()
+        out_png = job.get("output_png")
+        out_jpg = job.get("output_jpg")
+        if out_png:
+            os.makedirs(os.path.dirname(out_png), exist_ok=True)
+            full_out.save(out_png, "PNG")
+        if out_jpg:
+            os.makedirs(os.path.dirname(out_jpg), exist_ok=True)
+            rgb = QtGui.QImage(full_out.size(), QtGui.QImage.Format_RGB32)
+            rgb.fill(QtGui.QColor(255, 255, 255))
+            qp = QtGui.QPainter(rgb)
+            qp.drawImage(0, 0, full_out)
+            qp.end()
+            rgb.save(out_jpg, "JPG", 98)
+
+        # Optionally save reusable custom preset & .cube 3D LUT
+        if job.get("save_preset_name"):
+            from .retouch_engine import save_user_retouch_preset
+            save_user_retouch_preset(job["save_preset_name"], p)
+            rs._refresh_user_presets_combo()
+        if job.get("output_cube"):
+            from .retouch_engine import export_params_as_cube_lut
+            export_params_as_cube_lut(p, job["output_cube"], lut_size=17, title=job.get("cube_title", "MR_Autumn_Maple"))
+
+        # Capture live MR Retouch Studio Split Before/After UI screenshot
+        if job.get("ui_screenshot"):
+            rs.tabs.setCurrentIndex(int(job.get("screenshot_tab", 2)))
+            rs.btn_split_cmp.setChecked(True)
+            rs.canvas.split_ratio = 0.48
+            rs.canvas.fit_to_view()
+            win.toast_lbl.hide()
+            for _ in range(4):
+                QtWidgets.QApplication.processEvents()
+                QtCore.QThread.msleep(60)
+            win.grab().save(job["ui_screenshot"])
+
+        with open(report_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "ok": True,
+                "width": full_out.width(),
+                "height": full_out.height(),
+                "output_png": out_png,
+                "output_jpg": out_jpg,
+                "output_cube": job.get("output_cube"),
+                "ui_screenshot": job.get("ui_screenshot"),
+            }, f, indent=2, ensure_ascii=False)
+        win.close()
+        QtCore.QTimer.singleShot(50, QtWidgets.QApplication.instance().quit)
+    except Exception as exc:
+        with open(report_path, "w", encoding="utf-8") as f:
+            json.dump({"ok": False, "error": str(exc), "traceback": traceback.format_exc()}, f, indent=2)
+        QtWidgets.QApplication.instance().quit()
+
+
+def run(app_dir=None, argv=None):
+    argv = argv if argv is not None else sys.argv
+    if app_dir is None:
+        app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    if os.name == "nt":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MR.MangaRenderStudio.2.0")
+        except Exception:
+            pass
+
+    QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_EnableHighDpiScaling, True)
+    QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_UseHighDpiPixmaps, True)
+
+    app = QtWidgets.QApplication(argv)
+    app.setStyle("Fusion")
+    ui_font = QtGui.QFont("Microsoft YaHei UI", 9)
+    ui_font.setStyleStrategy(QtGui.QFont.PreferAntialias)
+    app.setFont(ui_font)
+    app.setApplicationName("MR")
+    app.setApplicationDisplayName("MR")
+
+    splash = MRMinimalSplash()
+    splash.show()
+    app.processEvents()
+
+    win = MRMainWindow(app_dir)
+
+    verify_dir = None
+    retouch_job = None
+    open_file_arg = None
+    for a in argv[1:]:
+        if a.startswith("--verify="):
+            verify_dir = a.split("=", 1)[1]
+        elif a.startswith("--retouch-job="):
+            retouch_job = a.split("=", 1)[1]
+        elif not a.startswith("-") and os.path.exists(a):
+            open_file_arg = a
+
+    if open_file_arg:
+        try:
+            win._bind_document(MRDocument.load_file(open_file_arg))
+        except Exception:
+            pass
+
+    if verify_dir:
+        QtCore.QTimer.singleShot(250, lambda: _run_automated_verify(win, splash, verify_dir))
+    elif retouch_job:
+        QtCore.QTimer.singleShot(200, lambda: _run_retouch_job(win, splash, retouch_job))
+    else:
+        def _reveal():
+            win.show()
+            win.raise_()
+            win.activateWindow()
+            win.canvas.fit_to_view()
+
+        QtCore.QTimer.singleShot(680, lambda: splash.fade_and_close(on_done=_reveal))
+
+    return app.exec_()

@@ -1,0 +1,1893 @@
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#ifdef _WIN32
+#define MR_EXPORT __declspec(dllexport)
+#else
+#define MR_EXPORT
+#endif
+
+static inline float clamp01(float v) {
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
+static inline uint8_t clamp_u8(float v) {
+    int iv = (int)(v + 0.5f);
+    return iv < 0 ? 0 : (iv > 255 ? 255 : (uint8_t)iv);
+}
+
+static inline float sample_lut(const uint8_t* lut, float val01) {
+    float pos = clamp01(val01) * 255.0f;
+    int idx = (int)pos;
+    if (idx >= 255) return lut[255] * (1.0f / 255.0f);
+    float frac = pos - (float)idx;
+    return ((float)lut[idx] * (1.0f - frac) + (float)lut[idx + 1] * frac) * (1.0f / 255.0f);
+}
+
+static inline void rgb_to_hsl(float r, float g, float b, float* h_out, float* s_out, float* l_out) {
+    float maxv = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    float minv = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    float l = (maxv + minv) * 0.5f;
+    float d = maxv - minv;
+    *l_out = l;
+    if (d < 1e-5f) {
+        *h_out = 0.0f;
+        *s_out = 0.0f;
+        return;
+    }
+    *s_out = (l > 0.5f) ? (d / (2.0f - maxv - minv + 1e-5f)) : (d / (maxv + minv + 1e-5f));
+    float h;
+    if (maxv == r) {
+        h = ((g - b) / d) * 60.0f;
+        if (h < 0.0f) h += 360.0f;
+    } else if (maxv == g) {
+        h = (((b - r) / d) + 2.0f) * 60.0f;
+    } else {
+        h = (((r - g) / d) + 4.0f) * 60.0f;
+    }
+    if (h >= 360.0f) h -= 360.0f;
+    *h_out = h;
+}
+
+static inline float hue2rgb(float p, float q, float t) {
+    if (t < 0.0f) t += 1.0f;
+    if (t > 1.0f) t -= 1.0f;
+    if (t < 1.0f / 6.0f) return p + (q - p) * 6.0f * t;
+    if (t < 0.5f) return q;
+    if (t < 2.0f / 3.0f) return p + (q - p) * (2.0f / 3.0f - t) * 6.0f;
+    return p;
+}
+
+static inline void hsl_to_rgb(float h, float s, float l, float* r_out, float* g_out, float* b_out) {
+    if (s < 1e-5f) {
+        *r_out = *g_out = *b_out = l;
+        return;
+    }
+    float q = l < 0.5f ? l * (1.0f + s) : (l + s - l * s);
+    float p = 2.0f * l - q;
+    float hk = h * (1.0f / 360.0f);
+    *r_out = hue2rgb(p, q, hk + 1.0f / 3.0f);
+    *g_out = hue2rgb(p, q, hk);
+    *b_out = hue2rgb(p, q, hk - 1.0f / 3.0f);
+}
+
+MR_EXPORT int mr_process_photo_pipeline(
+    const uint8_t* src_bits,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    const uint8_t* lut_rgb,
+    const float* hsl_lut,
+    const float* params
+) {
+    if (!src_bits || !dst_bits || width <= 0 || height <= 0) return 0;
+
+    const uint8_t* lut_b = lut_rgb;
+    const uint8_t* lut_g = lut_rgb + 256;
+    const uint8_t* lut_r = lut_rgb + 512;
+
+    float exposure   = params[0];
+    float contrast   = params[1];
+    float highlights = params[2];
+    float shadows    = params[3];
+    float whites     = params[4];
+    float blacks     = params[5];
+    float vibrance   = params[6];
+    float saturation = params[7];
+    float dehaze     = params[8];
+    float skin_smooth= params[9];
+    float clarity    = params[10];
+    float sharpen    = params[11];
+    float denoise    = params[12];
+    float vignette   = params[13];
+    float grain      = params[14];
+    int has_hsl      = params[15] > 0.5f;
+
+    float exp_mult = powf(2.0f, exposure);
+    int do_tone = fabsf(exposure) > 0.005f || fabsf(contrast) > 0.005f ||
+                  fabsf(highlights) > 0.005f || fabsf(shadows) > 0.005f ||
+                  fabsf(whites) > 0.005f || fabsf(blacks) > 0.005f ||
+                  fabsf(dehaze) > 0.005f;
+    int do_color = has_hsl || fabsf(vibrance) > 0.005f || fabsf(saturation) > 0.005f;
+    int do_spatial = skin_smooth > 0.01f || denoise > 0.01f || fabsf(clarity) > 0.01f ||
+                     sharpen > 0.01f || fabsf(vignette) > 0.01f || grain > 0.01f;
+
+    uint8_t* work_base = dst_bits;
+    if (do_spatial) {
+        work_base = (uint8_t*)malloc((size_t)height * (size_t)stride);
+        if (!work_base) return 0;
+    }
+
+    // Pass 1: Tone mapping, Dehaze, Recovery, Curves/WB LUT & 8-Band HSL
+    for (int y = 0; y < height; y++) {
+        const uint8_t* s_row = src_bits + (size_t)y * stride;
+        uint8_t* w_row = work_base + (size_t)y * stride;
+        for (int x = 0; x < width; x++) {
+            int off = x * 4;
+            float b = s_row[off]     * (1.0f / 255.0f);
+            float g = s_row[off + 1] * (1.0f / 255.0f);
+            float r = s_row[off + 2] * (1.0f / 255.0f);
+            uint8_t a = s_row[off + 3];
+
+            if (do_tone) {
+                if (fabsf(dehaze) > 0.005f) {
+                    float min_c = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                    if (dehaze > 0.0f) {
+                        float t = clamp01(1.0f - dehaze * 0.72f * min_c);
+                        float inv_t = 1.0f / (t > 0.22f ? t : 0.22f);
+                        float veil = (1.0f - t) * 0.85f;
+                        r = clamp01((r - veil) * inv_t);
+                        g = clamp01((g - veil) * inv_t);
+                        b = clamp01((b - veil) * inv_t);
+                    } else {
+                        float fog = -dehaze * 0.45f;
+                        r = r * (1.0f - fog) + 0.88f * fog;
+                        g = g * (1.0f - fog) + 0.90f * fog;
+                        b = b * (1.0f - fog) + 0.93f * fog;
+                    }
+                }
+
+                if (fabsf(exposure) > 0.005f) {
+                    r *= exp_mult;
+                    g *= exp_mult;
+                    b *= exp_mult;
+                    if (r > 0.85f) r = 0.85f + 0.15f * (1.0f - expf(-(r - 0.85f) * 6.5f));
+                    if (g > 0.85f) g = 0.85f + 0.15f * (1.0f - expf(-(g - 0.85f) * 6.5f));
+                    if (b > 0.85f) b = 0.85f + 0.15f * (1.0f - expf(-(b - 0.85f) * 6.5f));
+                }
+
+                float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                float cl_lum = clamp01(lum);
+                float inv_lum = 1.0f - cl_lum;
+                float dl = 0.0f;
+                if (fabsf(shadows) > 0.005f)    dl += shadows * 0.36f * inv_lum * inv_lum * (0.25f + 1.5f * cl_lum);
+                if (fabsf(highlights) > 0.005f) dl += highlights * 0.36f * cl_lum * cl_lum;
+                if (fabsf(whites) > 0.005f)     dl += whites * 0.24f * cl_lum * cl_lum * cl_lum;
+                if (fabsf(blacks) > 0.005f)     dl += blacks * 0.24f * inv_lum * inv_lum * inv_lum;
+
+                if (fabsf(dl) > 1e-4f) {
+                    float target_l = clamp01(lum + dl);
+                    if (lum > 0.015f) {
+                        float ratio = target_l / lum;
+                        float mix = clamp01(lum * 4.0f);
+                        r = clamp01((r * ratio) * mix + (r + dl) * (1.0f - mix));
+                        g = clamp01((g * ratio) * mix + (g + dl) * (1.0f - mix));
+                        b = clamp01((b * ratio) * mix + (b + dl) * (1.0f - mix));
+                    } else {
+                        r = clamp01(r + dl);
+                        g = clamp01(g + dl);
+                        b = clamp01(b + dl);
+                    }
+                }
+
+                if (fabsf(contrast) > 0.005f) {
+                    float c_slope = 1.0f + contrast * 0.85f;
+                    r = clamp01((r - 0.5f) * c_slope + 0.5f);
+                    g = clamp01((g - 0.5f) * c_slope + 0.5f);
+                    b = clamp01((b - 0.5f) * c_slope + 0.5f);
+                }
+            }
+
+            r = sample_lut(lut_r, r);
+            g = sample_lut(lut_g, g);
+            b = sample_lut(lut_b, b);
+
+            if (do_color) {
+                float h, s, l;
+                rgb_to_hsl(r, g, b, &h, &s, &l);
+                if (has_hsl && s > 0.015f) {
+                    int hi = ((int)h) % 360;
+                    if (hi < 0) hi += 360;
+                    int hb = hi * 3;
+                    h += hsl_lut[hb];
+                    if (h < 0.0f) h += 360.0f;
+                    if (h >= 360.0f) h -= 360.0f;
+                    s = clamp01(s * hsl_lut[hb + 1]);
+                    float lw = 1.0f - fabsf(2.0f * l - 1.0f) * 0.55f;
+                    l = clamp01(l + hsl_lut[hb + 2] * 0.34f * lw);
+                }
+                if (fabsf(vibrance) > 0.005f) {
+                    float skin_guard = 1.0f;
+                    if (vibrance > 0.0f && h >= 10.0f && h <= 46.0f) {
+                        float dist = fabsf(h - 26.0f) * (1.0f / 20.0f);
+                        skin_guard = 0.45f + 0.55f * clamp01(dist);
+                    }
+                    s = clamp01(s * (1.0f + vibrance * (1.0f - s) * 1.15f * skin_guard));
+                }
+                if (fabsf(saturation) > 0.005f) {
+                    s = clamp01(s * (1.0f + saturation));
+                }
+                hsl_to_rgb(h, s, l, &r, &g, &b);
+            }
+
+            w_row[off]     = clamp_u8(b * 255.0f);
+            w_row[off + 1] = clamp_u8(g * 255.0f);
+            w_row[off + 2] = clamp_u8(r * 255.0f);
+            w_row[off + 3] = a;
+        }
+    }
+
+    if (!do_spatial) return 1;
+
+    // Pass 2: Edge-Preserving Skin Smooth / Denoise, Clarity, Sharpen, Vignette, Film Grain
+    float smooth_amt = skin_smooth > denoise * 0.85f ? skin_smooth : denoise * 0.85f;
+    float sigma_c = 26.0f + smooth_amt * 44.0f;
+    float inv_2sigma2 = 1.0f / (2.0f * sigma_c * sigma_c);
+    float half_w = width * 0.5f;
+    float half_h = height * 0.5f;
+    float inv_diag2 = 1.0f / (half_w * half_w + half_h * half_h + 1.0f);
+
+    static const int off_x12[12] = { -2, 2, 0, 0, -4, 4, 0, 0, -3, 3, -3, 3 };
+    static const int off_y12[12] = { 0, 0, -2, 2, 0, 0, -4, 4, -3, -3, 3, 3 };
+
+    for (int y = 0; y < height; y++) {
+        const uint8_t* c_row = work_base + (size_t)y * stride;
+        uint8_t* d_row = dst_bits + (size_t)y * stride;
+        int ym1 = y > 0 ? y - 1 : 0;
+        int yp1 = y < height - 1 ? y + 1 : height - 1;
+        int ym8 = y > 8 ? y - 8 : 0;
+        int yp8 = y < height - 9 ? y + 8 : height - 1;
+
+        for (int x = 0; x < width; x++) {
+            int off = x * 4;
+            float b = (float)c_row[off];
+            float g = (float)c_row[off + 1];
+            float r = (float)c_row[off + 2];
+            uint8_t a = c_row[off + 3];
+
+            if (smooth_amt > 0.01f) {
+                float sum_b = b * 1.5f, sum_g = g * 1.5f, sum_r = r * 1.5f, sum_w = 1.5f;
+                for (int k = 0; k < 12; k++) {
+                    int nx = x + off_x12[k];
+                    int ny = y + off_y12[k];
+                    if (nx < 0) nx = 0; else if (nx >= width) nx = width - 1;
+                    if (ny < 0) ny = 0; else if (ny >= height) ny = height - 1;
+                    const uint8_t* np = work_base + (size_t)ny * stride + nx * 4;
+                    float nb = (float)np[0], ng = (float)np[1], nr = (float)np[2];
+                    float db = nb - b, dg = ng - g, dr = nr - r;
+                    float d2 = db * db + dg * dg + dr * dr;
+                    if (d2 < 7500.0f) {
+                        float w = expf(-d2 * inv_2sigma2);
+                        sum_b += nb * w;
+                        sum_g += ng * w;
+                        sum_r += nr * w;
+                        sum_w += w;
+                    }
+                }
+                float bb = sum_b / sum_w;
+                float bg = sum_g / sum_w;
+                float br = sum_r / sum_w;
+
+                float blend = smooth_amt * 0.85f;
+                if (skin_smooth > denoise) {
+                    int warm_skin = (r > g * 0.92f && g > b * 0.82f && r > 45.0f);
+                    blend = warm_skin ? (skin_smooth * 0.92f < 0.95f ? skin_smooth * 0.92f : 0.95f) : (skin_smooth * 0.48f);
+                }
+                b = b * (1.0f - blend) + bb * blend;
+                g = g * (1.0f - blend) + bg * blend;
+                r = r * (1.0f - blend) + br * blend;
+            }
+
+            if (fabsf(clarity) > 0.01f) {
+                int xm8 = x > 8 ? x - 8 : 0;
+                int xp8 = x < width - 9 ? x + 8 : width - 1;
+                const uint8_t* pN  = work_base + (size_t)ym8 * stride + x * 4;
+                const uint8_t* pS  = work_base + (size_t)yp8 * stride + x * 4;
+                const uint8_t* pW  = c_row + xm8 * 4;
+                const uint8_t* pE  = c_row + xp8 * 4;
+                const uint8_t* pNW = work_base + (size_t)ym8 * stride + xm8 * 4;
+                const uint8_t* pNE = work_base + (size_t)ym8 * stride + xp8 * 4;
+                const uint8_t* pSW = work_base + (size_t)yp8 * stride + xm8 * 4;
+                const uint8_t* pSE = work_base + (size_t)yp8 * stride + xp8 * 4;
+
+                float wide_b = (pN[0] + pS[0] + pW[0] + pE[0] + pNW[0] + pNE[0] + pSW[0] + pSE[0]) * 0.125f;
+                float wide_g = (pN[1] + pS[1] + pW[1] + pE[1] + pNW[1] + pNE[1] + pSW[1] + pSE[1]) * 0.125f;
+                float wide_r = (pN[2] + pS[2] + pW[2] + pE[2] + pNW[2] + pNE[2] + pSW[2] + pSE[2]) * 0.125f;
+
+                float lum01 = clamp01((0.2126f * r + 0.7152f * g + 0.0722f * b) * (1.0f / 255.0f));
+                float mid_mask = 4.0f * lum01 * (1.0f - lum01);
+                float c_amt = clarity * 0.70f * (0.25f + 0.75f * mid_mask);
+                b += (b - wide_b) * c_amt;
+                g += (g - wide_g) * c_amt;
+                r += (r - wide_r) * c_amt;
+            }
+
+            if (sharpen > 0.01f) {
+                // Luminance-Only Anti-Halo Multi-Scale Smart Sharpen (Lab-L equivalent: zero color-fringe ringing!)
+                int xm1 = x > 0 ? x - 1 : 0;
+                int xp1 = x < width - 1 ? x + 1 : width - 1;
+                int xm2 = x > 2 ? x - 2 : 0;
+                int xp2 = x < width - 3 ? x + 2 : width - 1;
+                int ym2 = y > 2 ? y - 2 : 0;
+                int yp2 = y < height - 3 ? y + 2 : height - 1;
+
+                const uint8_t* uN  = work_base + (size_t)ym1 * stride + x * 4;
+                const uint8_t* uS  = work_base + (size_t)yp1 * stride + x * 4;
+                const uint8_t* uW  = c_row + xm1 * 4;
+                const uint8_t* uE  = c_row + xp1 * 4;
+                const uint8_t* uNW = work_base + (size_t)ym1 * stride + xm1 * 4;
+                const uint8_t* uNE = work_base + (size_t)ym1 * stride + xp1 * 4;
+                const uint8_t* uSW = work_base + (size_t)yp1 * stride + xm1 * 4;
+                const uint8_t* uSE = work_base + (size_t)yp1 * stride + xp1 * 4;
+
+                float g1_b = ((uN[0] + uS[0] + uW[0] + uE[0]) * 2.0f + (uNW[0] + uNE[0] + uSW[0] + uSE[0])) * (1.0f / 12.0f);
+                float g1_g = ((uN[1] + uS[1] + uW[1] + uE[1]) * 2.0f + (uNW[1] + uNE[1] + uSW[1] + uSE[1])) * (1.0f / 12.0f);
+                float g1_r = ((uN[2] + uS[2] + uW[2] + uE[2]) * 2.0f + (uNW[2] + uNE[2] + uSW[2] + uSE[2])) * (1.0f / 12.0f);
+
+                const uint8_t* mN  = work_base + (size_t)ym2 * stride + x * 4;
+                const uint8_t* mS  = work_base + (size_t)yp2 * stride + x * 4;
+                const uint8_t* mW  = c_row + xm2 * 4;
+                const uint8_t* mE  = c_row + xp2 * 4;
+                const uint8_t* mNW = work_base + (size_t)ym2 * stride + xm2 * 4;
+                const uint8_t* mNE = work_base + (size_t)ym2 * stride + xp2 * 4;
+                const uint8_t* mSW = work_base + (size_t)yp2 * stride + xm2 * 4;
+                const uint8_t* mSE = work_base + (size_t)yp2 * stride + xp2 * 4;
+
+                float g2_b = (mN[0] + mS[0] + mW[0] + mE[0] + mNW[0] + mNE[0] + mSW[0] + mSE[0]) * 0.125f;
+                float g2_g = (mN[1] + mS[1] + mW[1] + mE[1] + mNW[1] + mNE[1] + mSW[1] + mSE[1]) * 0.125f;
+                float g2_r = (mN[2] + mS[2] + mW[2] + mE[2] + mNW[2] + mNE[2] + mSW[2] + mSE[2]) * 0.125f;
+
+                float lc = 0.2126f * (float)c_row[off + 2] + 0.7152f * (float)c_row[off + 1] + 0.0722f * (float)c_row[off];
+                float l1 = 0.2126f * g1_r + 0.7152f * g1_g + 0.0722f * g1_b;
+                float l2 = 0.2126f * g2_r + 0.7152f * g2_g + 0.0722f * g2_b;
+
+                float d1 = lc - l1;
+                float d2 = lc - l2;
+                float emag = fabsf(d2) + 0.6f * fabsf(d1);
+                float gate = clamp01((emag - 2.0f) * (1.0f / 5.5f));
+                // Smooth tanh rolloff preserves fine leaf veins while completely eliminating harsh white/black border halos!
+                float raw_add = (d1 * 1.15f + d2 * 0.55f) * sharpen * gate;
+                float max_h = 18.0f + sharpen * 12.0f;
+                float dl = tanhf(raw_add / max_h) * max_h;
+
+                b += dl;
+                g += dl;
+                r += dl;
+            }
+
+            if (fabsf(vignette) > 0.01f) {
+                float dx = (float)x - half_w;
+                float dy = (float)y - half_h;
+                float r2 = (dx * dx + dy * dy) * inv_diag2;
+                float fall = r2 * r2;
+                if (vignette < 0.0f) {
+                    float vm = 1.0f + vignette * 0.92f * fall;
+                    if (vm < 0.12f) vm = 0.12f;
+                    b *= vm; g *= vm; r *= vm;
+                } else {
+                    float vl = vignette * 210.0f * fall;
+                    b += vl; g += vl; r += vl;
+                }
+            }
+
+            if (grain > 0.01f) {
+                uint32_t hs = (uint32_t)(x * 374761393u + y * 668265263u);
+                hs = (hs ^ (hs >> 13)) * 1274126177u;
+                float noise = ((int)(hs & 0xFFFFu) * (1.0f / 32768.0f)) - 1.0f;
+                float lum01 = clamp01((0.2126f * r + 0.7152f * g + 0.0722f * b) * (1.0f / 255.0f));
+                float ga = noise * grain * 34.0f * (0.35f + 0.65f * 4.0f * lum01 * (1.0f - lum01));
+                b += ga; g += ga; r += ga;
+            }
+
+            d_row[off]     = clamp_u8(b);
+            d_row[off + 1] = clamp_u8(g);
+            d_row[off + 2] = clamp_u8(r);
+            d_row[off + 3] = a;
+        }
+    }
+
+    free(work_base);
+    return 1;
+}
+
+MR_EXPORT int mr_compute_histogram(
+    const uint8_t* src_bits,
+    int width,
+    int height,
+    int stride,
+    int32_t* hist_out
+) {
+    if (!src_bits || !hist_out || width <= 0 || height <= 0) return 0;
+    memset(hist_out, 0, sizeof(int32_t) * 1024);
+    int step_y = height > 900 ? 2 : 1;
+    int step_x = width > 900 ? 2 : 1;
+    for (int y = 0; y < height; y += step_y) {
+        const uint8_t* row = src_bits + (size_t)y * stride;
+        for (int x = 0; x < width; x += step_x) {
+            int off = x * 4;
+            uint8_t b = row[off];
+            uint8_t g = row[off + 1];
+            uint8_t r = row[off + 2];
+            int lum = (r * 54 + g * 183 + b * 19) >> 8;
+            hist_out[b]++;
+            hist_out[256 + g]++;
+            hist_out[512 + r]++;
+            hist_out[768 + lum]++;
+        }
+    }
+    return 1;
+}
+
+static inline void bilinear_sample(
+    const uint8_t* buf, int width, int height, int stride,
+    float fx, float fy, float* b_out, float* g_out, float* r_out
+) {
+    if (fx < 0.0f) fx = 0.0f; else if (fx > (float)width - 1.001f) fx = (float)width - 1.001f;
+    if (fy < 0.0f) fy = 0.0f; else if (fy > (float)height - 1.001f) fy = (float)height - 1.001f;
+    int x0 = (int)fx;
+    int y0 = (int)fy;
+    int x1 = (x0 + 1 < width) ? (x0 + 1) : x0;
+    int y1 = (y0 + 1 < height) ? (y0 + 1) : y0;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+
+    const uint8_t* p00 = buf + (size_t)y0 * stride + x0 * 4;
+    const uint8_t* p10 = buf + (size_t)y0 * stride + x1 * 4;
+    const uint8_t* p01 = buf + (size_t)y1 * stride + x0 * 4;
+    const uint8_t* p11 = buf + (size_t)y1 * stride + x1 * 4;
+
+    float w00 = (1.0f - tx) * (1.0f - ty);
+    float w10 = tx * (1.0f - ty);
+    float w01 = (1.0f - tx) * ty;
+    float w11 = tx * ty;
+
+    *b_out = p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
+    *g_out = p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
+    *r_out = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
+}
+
+MR_EXPORT int mr_apply_local_brush(
+    uint8_t* dst_base,
+    const uint8_t* orig_bits,
+    int width,
+    int height,
+    int stride,
+    int mode,
+    float x0,
+    float y0,
+    float x1,
+    float y1,
+    float radius,
+    float strength,
+    float src_off_x,
+    float src_off_y
+) {
+    if (!dst_base || radius < 1.5f || width <= 0 || height <= 0) return 0;
+    const uint8_t* ref_orig = orig_bits ? orig_bits : dst_base;
+
+    float min_x = x0 < x1 ? x0 : x1;
+    float max_x = x0 > x1 ? x0 : x1;
+    float min_y = y0 < y1 ? y0 : y1;
+    float max_y = y0 > y1 ? y0 : y1;
+
+    int rx0 = (int)floorf(min_x - radius - 3.0f);
+    int ry0 = (int)floorf(min_y - radius - 3.0f);
+    int rx1 = (int)ceilf(max_x + radius + 3.0f);
+    int ry1 = (int)ceilf(max_y + radius + 3.0f);
+    if (rx0 < 0) rx0 = 0;
+    if (ry0 < 0) ry0 = 0;
+    if (rx1 >= width) rx1 = width - 1;
+    if (ry1 >= height) ry1 = height - 1;
+
+    int rw = rx1 - rx0 + 1;
+    int rh = ry1 - ry0 + 1;
+    if (rw <= 0 || rh <= 0) return 0;
+
+    uint8_t* roi_snap = (uint8_t*)malloc((size_t)rw * (size_t)rh * 4);
+    if (!roi_snap) return 0;
+
+    for (int yy = 0; yy < rh; yy++) {
+        memcpy(roi_snap + (size_t)yy * rw * 4, dst_base + (size_t)(ry0 + yy) * stride + rx0 * 4, (size_t)rw * 4);
+    }
+
+    float ring_x[24], ring_y[24], ring_b[24], ring_g[24], ring_r[24];
+    if (mode == 5) {
+        float sample_r = radius * 1.18f;
+        for (int k = 0; k < 24; k++) {
+            float ang = (float)(2.0 * 3.14159265358979323846 * k / 24.0);
+            float sx = x1 + cosf(ang) * sample_r;
+            float sy = y1 + sinf(ang) * sample_r;
+            ring_x[k] = sx;
+            ring_y[k] = sy;
+            bilinear_sample(dst_base, width, height, stride, sx, sy, &ring_b[k], &ring_g[k], &ring_r[k]);
+        }
+    }
+
+    float r_sq = radius * radius;
+    float inv_r_sq = 1.0f / r_sq;
+    float dx_vec = x1 - x0;
+    float dy_vec = y1 - y0;
+
+    for (int yy = 0; yy < rh; yy++) {
+        int py = ry0 + yy;
+        uint8_t* out_row = dst_base + (size_t)py * stride;
+        const uint8_t* snap_row = roi_snap + (size_t)yy * rw * 4;
+
+        for (int xx = 0; xx < rw; xx++) {
+            int px = rx0 + xx;
+            float dx = (float)px - x1;
+            float dy = (float)py - y1;
+            float d2 = dx * dx + dy * dy;
+            if (d2 >= r_sq) continue;
+
+            float norm = 1.0f - d2 * inv_r_sq;
+            float falloff = norm * norm;
+            int out_off = px * 4;
+            int s_off = xx * 4;
+
+            if (mode == 1) {
+                // Liquify Forward Push
+                float w_amt = falloff * strength * 0.92f;
+                float sx = (float)px - dx_vec * w_amt;
+                float sy = (float)py - dy_vec * w_amt;
+                float sb, sg, sr;
+                if (sx >= (float)rx0 && sx < (float)rx1 && sy >= (float)ry0 && sy < (float)ry1) {
+                    bilinear_sample(roi_snap, rw, rh, rw * 4, sx - (float)rx0, sy - (float)ry0, &sb, &sg, &sr);
+                } else {
+                    bilinear_sample(dst_base, width, height, stride, sx, sy, &sb, &sg, &sr);
+                }
+                out_row[out_off]     = clamp_u8(sb);
+                out_row[out_off + 1] = clamp_u8(sg);
+                out_row[out_off + 2] = clamp_u8(sr);
+            } else if (mode == 2 || mode == 3) {
+                // Mode 2: Liquify Bloat | Mode 3: Liquify Pucker
+                float dir = (mode == 2) ? -1.0f : 1.0f;
+                float scale = 1.0f + dir * falloff * strength * 0.24f;
+                float sx = x1 + dx * scale;
+                float sy = y1 + dy * scale;
+                float sb, sg, sr;
+                if (sx >= (float)rx0 && sx < (float)rx1 && sy >= (float)ry0 && sy < (float)ry1) {
+                    bilinear_sample(roi_snap, rw, rh, rw * 4, sx - (float)rx0, sy - (float)ry0, &sb, &sg, &sr);
+                } else {
+                    bilinear_sample(dst_base, width, height, stride, sx, sy, &sb, &sg, &sr);
+                }
+                out_row[out_off]     = clamp_u8(sb);
+                out_row[out_off + 1] = clamp_u8(sg);
+                out_row[out_off + 2] = clamp_u8(sr);
+            } else if (mode == 4) {
+                // Liquify Reconstruct
+                const uint8_t* op = ref_orig + (size_t)py * stride + out_off;
+                float mix = clamp01(falloff * strength * 0.65f);
+                out_row[out_off]     = clamp_u8(snap_row[s_off]     * (1.0f - mix) + op[0] * mix);
+                out_row[out_off + 1] = clamp_u8(snap_row[s_off + 1] * (1.0f - mix) + op[1] * mix);
+                out_row[out_off + 2] = clamp_u8(snap_row[s_off + 2] * (1.0f - mix) + op[2] * mix);
+            } else if (mode == 5) {
+                // Spot Healing / Blemish Removal
+                float sum_b = 0.0f, sum_g = 0.0f, sum_r = 0.0f, sum_w = 0.0f;
+                for (int k = 0; k < 24; k++) {
+                    float kx = (float)px - ring_x[k];
+                    float ky = (float)py - ring_y[k];
+                    float kd2 = kx * kx + ky * ky + 4.0f;
+                    float kw = 1.0f / (kd2 * kd2);
+                    sum_b += ring_b[k] * kw;
+                    sum_g += ring_g[k] * kw;
+                    sum_r += ring_r[k] * kw;
+                    sum_w += kw;
+                }
+                float hb = sum_b / sum_w;
+                float hg = sum_g / sum_w;
+                float hr = sum_r / sum_w;
+                uint32_t hs = (uint32_t)(px * 374761393u + py * 668265263u);
+                hs = (hs ^ (hs >> 13)) * 1274126177u;
+                float micro = (((int)(hs & 0xFFFFu) * (1.0f / 32768.0f)) - 1.0f) * 2.2f;
+                float feather = clamp01(norm * 1.45f) * strength;
+                feather = feather * feather * (3.0f - 2.0f * feather);
+                out_row[out_off]     = clamp_u8(snap_row[s_off]     * (1.0f - feather) + (hb + micro) * feather);
+                out_row[out_off + 1] = clamp_u8(snap_row[s_off + 1] * (1.0f - feather) + (hg + micro) * feather);
+                out_row[out_off + 2] = clamp_u8(snap_row[s_off + 2] * (1.0f - feather) + (hr + micro) * feather);
+            } else if (mode == 6) {
+                // Clone Stamp
+                float sx = (float)px + src_off_x;
+                float sy = (float)py + src_off_y;
+                if (sx >= 0.0f && sx < (float)width && sy >= 0.0f && sy < (float)height) {
+                    float sb, sg, sr;
+                    bilinear_sample(ref_orig, width, height, stride, sx, sy, &sb, &sg, &sr);
+                    float mix = clamp01(falloff * strength * 0.85f);
+                    out_row[out_off]     = clamp_u8(snap_row[s_off]     * (1.0f - mix) + sb * mix);
+                    out_row[out_off + 1] = clamp_u8(snap_row[s_off + 1] * (1.0f - mix) + sg * mix);
+                    out_row[out_off + 2] = clamp_u8(snap_row[s_off + 2] * (1.0f - mix) + sr * mix);
+                }
+            } else if (mode == 7 || mode == 8) {
+                // Dodge / Burn
+                float amt = falloff * strength * 0.16f;
+                float b = snap_row[s_off]     * (1.0f / 255.0f);
+                float g = snap_row[s_off + 1] * (1.0f / 255.0f);
+                float r = snap_row[s_off + 2] * (1.0f / 255.0f);
+                if (mode == 7) {
+                    b += (1.0f - b) * amt;
+                    g += (1.0f - g) * amt;
+                    r += (1.0f - r) * amt;
+                } else {
+                    b *= (1.0f - amt);
+                    g *= (1.0f - amt);
+                    r *= (1.0f - amt);
+                }
+                out_row[out_off]     = clamp_u8(b * 255.0f);
+                out_row[out_off + 1] = clamp_u8(g * 255.0f);
+                out_row[out_off + 2] = clamp_u8(r * 255.0f);
+            } else if (mode == 9) {
+                // Local Blur / Bokeh Soften
+                float sum_b = 0.0f, sum_g = 0.0f, sum_r = 0.0f;
+                int cnt = 0;
+                for (int ky = -2; ky <= 2; ky++) {
+                    int syy = yy + ky * 2;
+                    if (syy < 0) syy = 0; else if (syy >= rh) syy = rh - 1;
+                    for (int kx = -2; kx <= 2; kx++) {
+                        int sxx = xx + kx * 2;
+                        if (sxx < 0) sxx = 0; else if (sxx >= rw) sxx = rw - 1;
+                        const uint8_t* kp = roi_snap + ((size_t)syy * rw + sxx) * 4;
+                        sum_b += kp[0]; sum_g += kp[1]; sum_r += kp[2];
+                        cnt++;
+                    }
+                }
+                float mix = clamp01(falloff * strength * 0.75f);
+                out_row[out_off]     = clamp_u8(snap_row[s_off]     * (1.0f - mix) + (sum_b / cnt) * mix);
+                out_row[out_off + 1] = clamp_u8(snap_row[s_off + 1] * (1.0f - mix) + (sum_g / cnt) * mix);
+                out_row[out_off + 2] = clamp_u8(snap_row[s_off + 2] * (1.0f - mix) + (sum_r / cnt) * mix);
+            } else if (mode == 10) {
+                // Local Luminance Anti-Halo Detail Sharpen Brush (silky per-dab buildup, zero sky ringing!)
+                int xm1 = xx > 0 ? xx - 1 : 0;
+                int xp1 = xx < rw - 1 ? xx + 1 : rw - 1;
+                int ym1 = yy > 0 ? yy - 1 : 0;
+                int yp1 = yy < rh - 1 ? yy + 1 : rh - 1;
+                int xm2 = xx > 2 ? xx - 2 : 0;
+                int xp2 = xx < rw - 3 ? xx + 2 : rw - 1;
+                int ym2 = yy > 2 ? yy - 2 : 0;
+                int yp2 = yy < rh - 3 ? yy + 2 : rh - 1;
+
+                const uint8_t* n1 = roi_snap + ((size_t)ym1 * rw + xx) * 4;
+                const uint8_t* s1 = roi_snap + ((size_t)yp1 * rw + xx) * 4;
+                const uint8_t* w1 = roi_snap + ((size_t)yy  * rw + xm1) * 4;
+                const uint8_t* e1 = roi_snap + ((size_t)yy  * rw + xp1) * 4;
+                float g1_b = (n1[0] + s1[0] + w1[0] + e1[0]) * 0.25f;
+                float g1_g = (n1[1] + s1[1] + w1[1] + e1[1]) * 0.25f;
+                float g1_r = (n1[2] + s1[2] + w1[2] + e1[2]) * 0.25f;
+
+                const uint8_t* n2  = roi_snap + ((size_t)ym2 * rw + xx) * 4;
+                const uint8_t* s2  = roi_snap + ((size_t)yp2 * rw + xx) * 4;
+                const uint8_t* w2  = roi_snap + ((size_t)yy  * rw + xm2) * 4;
+                const uint8_t* e2  = roi_snap + ((size_t)yy  * rw + xp2) * 4;
+                const uint8_t* nw2 = roi_snap + ((size_t)ym2 * rw + xm2) * 4;
+                const uint8_t* ne2 = roi_snap + ((size_t)ym2 * rw + xp2) * 4;
+                const uint8_t* sw2 = roi_snap + ((size_t)yp2 * rw + xm2) * 4;
+                const uint8_t* se2 = roi_snap + ((size_t)yp2 * rw + xp2) * 4;
+                float g2_b = (n2[0] + s2[0] + w2[0] + e2[0] + nw2[0] + ne2[0] + sw2[0] + se2[0]) * 0.125f;
+                float g2_g = (n2[1] + s2[1] + w2[1] + e2[1] + nw2[1] + ne2[1] + sw2[1] + se2[1]) * 0.125f;
+                float g2_r = (n2[2] + s2[2] + w2[2] + e2[2] + nw2[2] + ne2[2] + sw2[2] + se2[2]) * 0.125f;
+
+                float cb = (float)snap_row[s_off];
+                float cg = (float)snap_row[s_off + 1];
+                float cr = (float)snap_row[s_off + 2];
+
+                // Protect bright blue sky pixels from being sharpened when brushing across leaf edges
+                int is_sky = (cb > cr * 1.25f && cb > 145.0f && cg > 130.0f);
+                if (!is_sky) {
+                    float lc = 0.2126f * cr + 0.7152f * cg + 0.0722f * cb;
+                    float l1 = 0.2126f * g1_r + 0.7152f * g1_g + 0.0722f * g1_b;
+                    float l2 = 0.2126f * g2_r + 0.7152f * g2_g + 0.0722f * g2_b;
+                    float d1 = lc - l1;
+                    float d2 = lc - l2;
+                    float emag = fabsf(d2) + 0.6f * fabsf(d1);
+                    float gate = clamp01((emag - 2.4f) * (1.0f / 6.0f));
+                    // Gentle per-dab luminance push + smooth tanh anti-halo ceiling (10.0 max per dab)
+                    float raw_dl = (d1 * 0.24f + d2 * 0.14f) * falloff * strength * gate;
+                    float dl = tanhf(raw_dl / 9.5f) * 9.5f;
+                    out_row[out_off]     = clamp_u8(cb + dl);
+                    out_row[out_off + 1] = clamp_u8(cg + dl);
+                    out_row[out_off + 2] = clamp_u8(cr + dl);
+                }
+            }
+        }
+    }
+
+    free(roi_snap);
+    return 1;
+}
+
+MR_EXPORT int mr_extract_lineart_to_alpha(
+    const uint8_t* src_bits,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    int white_thresh,
+    int black_point,
+    int ink_r,
+    int ink_g,
+    int ink_b,
+    int premultiplied_out
+) {
+    if (!src_bits || !dst_bits || width <= 0 || height <= 0) return 0;
+    if (white_thresh <= black_point + 5) white_thresh = black_point + 6;
+    float inv_span = 1.0f / (float)(white_thresh - black_point);
+
+    for (int y = 0; y < height; y++) {
+        const uint8_t* s_row = src_bits + (size_t)y * stride;
+        uint8_t* d_row = dst_bits + (size_t)y * stride;
+        for (int x = 0; x < width; x++) {
+            int off = x * 4;
+            uint8_t b = s_row[off];
+            uint8_t g = s_row[off + 1];
+            uint8_t r = s_row[off + 2];
+            uint8_t a = s_row[off + 3];
+            if (a < 5) {
+                d_row[off] = d_row[off + 1] = d_row[off + 2] = d_row[off + 3] = 0;
+                continue;
+            }
+            float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            float ink_alpha = clamp01(((float)white_thresh - lum) * inv_span) * (a * (1.0f / 255.0f));
+            uint8_t out_a = clamp_u8(ink_alpha * 255.0f);
+            if (out_a == 0) {
+                d_row[off] = d_row[off + 1] = d_row[off + 2] = d_row[off + 3] = 0;
+            } else if (premultiplied_out) {
+                float af = out_a * (1.0f / 255.0f);
+                d_row[off]     = clamp_u8(ink_b * af);
+                d_row[off + 1] = clamp_u8(ink_g * af);
+                d_row[off + 2] = clamp_u8(ink_r * af);
+                d_row[off + 3] = out_a;
+            } else {
+                d_row[off]     = (uint8_t)ink_b;
+                d_row[off + 1] = (uint8_t)ink_g;
+                d_row[off + 2] = (uint8_t)ink_r;
+                d_row[off + 3] = out_a;
+            }
+        }
+    }
+    return 1;
+}
+
+MR_EXPORT int mr_smart_subject_cutout(
+    const uint8_t* src_bits,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    int tolerance,
+    int sticker_stroke_px,
+    int bg_b,
+    int bg_g,
+    int bg_r,
+    int bg_a
+) {
+    if (!src_bits || !dst_bits || width <= 0 || height <= 0) return 0;
+    size_t npix = (size_t)width * (size_t)height;
+
+    // Sample 16 perimeter background anchors around the border of the photo
+    float anch_b[16], anch_g[16], anch_r[16];
+    int xs[4] = { 2, width / 3, (width * 2) / 3, width - 3 };
+    int ys[4] = { 2, height / 3, (height * 2) / 3, height - 3 };
+    for (int i = 0; i < 4; i++) {
+        if (xs[i] < 0) xs[i] = 0; else if (xs[i] >= width) xs[i] = width - 1;
+        if (ys[i] < 0) ys[i] = 0; else if (ys[i] >= height) ys[i] = height - 1;
+    }
+    int coords[16][2] = {
+        {xs[0], ys[0]}, {xs[1], ys[0]}, {xs[2], ys[0]}, {xs[3], ys[0]},
+        {xs[0], ys[3]}, {xs[1], ys[3]}, {xs[2], ys[3]}, {xs[3], ys[3]},
+        {xs[0], ys[1]}, {xs[0], ys[2]}, {xs[3], ys[1]}, {xs[3], ys[2]},
+        {0, 0}, {width - 1, 0}, {0, height - 1}, {width - 1, height - 1}
+    };
+    for (int k = 0; k < 16; k++) {
+        const uint8_t* p = src_bits + (size_t)coords[k][1] * stride + coords[k][0] * 4;
+        anch_b[k] = (float)p[0];
+        anch_g[k] = (float)p[1];
+        anch_r[k] = (float)p[2];
+    }
+
+    uint8_t* bg_visited = (uint8_t*)calloc(npix, 1);
+    uint8_t* fg_alpha   = (uint8_t*)malloc(npix);
+    int32_t* queue      = (int32_t*)malloc(npix * sizeof(int32_t));
+    if (!bg_visited || !fg_alpha || !queue) {
+        free(bg_visited); free(fg_alpha); free(queue);
+        return 0;
+    }
+
+    float tol_f = (float)(tolerance < 8 ? 8 : tolerance);
+    float hard_sq = tol_f * tol_f * 3.0f;
+    float soft_sq = (tol_f + 22.0f) * (tol_f + 22.0f) * 3.0f;
+    float step_sq = (tol_f * 0.62f) * (tol_f * 0.62f) * 3.0f;
+
+    size_t q_head = 0, q_tail = 0;
+    // Seed BFS from all 4 outer edges so enclosed interior subject colors (eyes, white shirt) are NEVER punched out!
+    for (int x = 0; x < width; x++) {
+        size_t i_top = (size_t)x;
+        size_t i_bot = (size_t)(height - 1) * width + x;
+        bg_visited[i_top] = 1; queue[q_tail++] = (int32_t)i_top;
+        if (!bg_visited[i_bot]) { bg_visited[i_bot] = 1; queue[q_tail++] = (int32_t)i_bot; }
+    }
+    for (int y = 1; y < height - 1; y++) {
+        size_t i_l = (size_t)y * width;
+        size_t i_r = (size_t)y * width + (width - 1);
+        if (!bg_visited[i_l]) { bg_visited[i_l] = 1; queue[q_tail++] = (int32_t)i_l; }
+        if (!bg_visited[i_r]) { bg_visited[i_r] = 1; queue[q_tail++] = (int32_t)i_r; }
+    }
+
+    static const int dx4[4] = { -1, 1, 0, 0 };
+    static const int dy4[4] = { 0, 0, -1, 1 };
+
+    while (q_head < q_tail) {
+        int32_t cur = queue[q_head++];
+        int cy = cur / width;
+        int cx = cur - cy * width;
+        const uint8_t* cp = src_bits + (size_t)cy * stride + cx * 4;
+        float cb = (float)cp[0], cg = (float)cp[1], cr = (float)cp[2];
+
+        for (int d = 0; d < 4; d++) {
+            int nx = cx + dx4[d];
+            int ny = cy + dy4[d];
+            if (nx < 0 || nx >= width || ny < 0 || ny >= height) continue;
+            size_t ni = (size_t)ny * width + nx;
+            if (bg_visited[ni]) continue;
+
+            const uint8_t* np = src_bits + (size_t)ny * stride + nx * 4;
+            if (np[3] < 16) {
+                bg_visited[ni] = 1;
+                queue[q_tail++] = (int32_t)ni;
+                continue;
+            }
+            float nb = (float)np[0], ng = (float)np[1], nr = (float)np[2];
+            // Check local neighbor smoothness AND similarity to nearest border background anchor
+            float sdb = nb - cb, sdg = ng - cg, sdr = nr - cr;
+            float step_d2 = sdb * sdb + sdg * sdg + sdr * sdr;
+            if (step_d2 > step_sq) continue;
+
+            float min_anch_d2 = 1e9f;
+            for (int k = 0; k < 16; k++) {
+                float db = nb - anch_b[k], dg = ng - anch_g[k], dr = nr - anch_r[k];
+                float d2 = db * db + dg * dg + dr * dr;
+                if (d2 < min_anch_d2) min_anch_d2 = d2;
+            }
+            if (min_anch_d2 <= hard_sq) {
+                bg_visited[ni] = 1;
+                queue[q_tail++] = (int32_t)ni;
+            }
+        }
+    }
+
+    // Build smooth anti-aliased foreground alpha mask
+    for (int y = 0; y < height; y++) {
+        const uint8_t* s_row = src_bits + (size_t)y * stride;
+        size_t row_i = (size_t)y * width;
+        for (int x = 0; x < width; x++) {
+            size_t idx = row_i + x;
+            int off = x * 4;
+            if (s_row[off + 3] < 10) {
+                fg_alpha[idx] = 0;
+            } else if (bg_visited[idx]) {
+                fg_alpha[idx] = 0;
+            } else {
+                // Soft edge feather if touching visited background
+                int touches_bg = 0;
+                if (x > 0 && bg_visited[idx - 1]) touches_bg++;
+                if (x + 1 < width && bg_visited[idx + 1]) touches_bg++;
+                if (y > 0 && bg_visited[idx - width]) touches_bg++;
+                if (y + 1 < height && bg_visited[idx + width]) touches_bg++;
+                if (touches_bg > 0) {
+                    float nb = (float)s_row[off], ng = (float)s_row[off + 1], nr = (float)s_row[off + 2];
+                    float min_d2 = 1e9f;
+                    for (int k = 0; k < 16; k++) {
+                        float db = nb - anch_b[k], dg = ng - anch_g[k], dr = nr - anch_r[k];
+                        float d2 = db * db + dg * dg + dr * dr;
+                        if (d2 < min_d2) min_d2 = d2;
+                    }
+                    float ramp = clamp01((min_d2 - hard_sq * 0.7f) / (soft_sq - hard_sq * 0.7f + 1.0f));
+                    fg_alpha[idx] = clamp_u8((0.35f + 0.65f * ramp) * s_row[off + 3]);
+                } else {
+                    fg_alpha[idx] = s_row[off + 3];
+                }
+            }
+        }
+    }
+
+    // Optional White Sticker Outline dilation (2-pass separable circular approximation!)
+    uint8_t* sticker_alpha = NULL;
+    if (sticker_stroke_px > 0) {
+        int rad = sticker_stroke_px > 24 ? 24 : sticker_stroke_px;
+        uint8_t* h_dil = (uint8_t*)calloc(npix, 1);
+        sticker_alpha  = (uint8_t*)calloc(npix, 1);
+        if (h_dil && sticker_alpha) {
+            for (int y = 0; y < height; y++) {
+                size_t ri = (size_t)y * width;
+                for (int x = 0; x < width; x++) {
+                    uint8_t mx = 0;
+                    int x0 = x - rad < 0 ? 0 : x - rad;
+                    int x1 = x + rad >= width ? width - 1 : x + rad;
+                    for (int xx = x0; xx <= x1; xx++) {
+                        if (fg_alpha[ri + xx] > mx) mx = fg_alpha[ri + xx];
+                    }
+                    h_dil[ri + x] = mx;
+                }
+            }
+            for (int y = 0; y < height; y++) {
+                int y0 = y - rad < 0 ? 0 : y - rad;
+                int y1 = y + rad >= height ? height - 1 : y + rad;
+                for (int x = 0; x < width; x++) {
+                    uint8_t mx = 0;
+                    for (int yy = y0; yy <= y1; yy++) {
+                        uint8_t v = h_dil[(size_t)yy * width + x];
+                        if (v > mx) mx = v;
+                    }
+                    sticker_alpha[(size_t)y * width + x] = mx;
+                }
+            }
+        }
+        free(h_dil);
+    }
+
+    // Composite Background -> Optional White Sticker Border -> Cutout Subject!
+    for (int y = 0; y < height; y++) {
+        const uint8_t* s_row = src_bits + (size_t)y * stride;
+        uint8_t* d_row = dst_bits + (size_t)y * stride;
+        size_t ri = (size_t)y * width;
+        for (int x = 0; x < width; x++) {
+            size_t idx = ri + x;
+            int off = x * 4;
+
+            float out_b = (float)bg_b;
+            float out_g = (float)bg_g;
+            float out_r = (float)bg_r;
+            float out_a = bg_a * (1.0f / 255.0f);
+
+            if (sticker_alpha && sticker_alpha[idx] > 0) {
+                float sa = sticker_alpha[idx] * (1.0f / 255.0f);
+                float na = sa + out_a * (1.0f - sa);
+                if (na > 1e-4f) {
+                    out_b = (255.0f * sa + out_b * out_a * (1.0f - sa)) / na;
+                    out_g = (255.0f * sa + out_g * out_a * (1.0f - sa)) / na;
+                    out_r = (255.0f * sa + out_r * out_a * (1.0f - sa)) / na;
+                }
+                out_a = na;
+            }
+
+            float fa = fg_alpha[idx] * (1.0f / 255.0f);
+            if (fa > 0.0f) {
+                float na = fa + out_a * (1.0f - fa);
+                if (na > 1e-4f) {
+                    out_b = (s_row[off]     * fa + out_b * out_a * (1.0f - fa)) / na;
+                    out_g = (s_row[off + 1] * fa + out_g * out_a * (1.0f - fa)) / na;
+                    out_r = (s_row[off + 2] * fa + out_r * out_a * (1.0f - fa)) / na;
+                }
+                out_a = na;
+            }
+
+            if (out_a <= 1e-4f) {
+                d_row[off] = d_row[off + 1] = d_row[off + 2] = d_row[off + 3] = 0;
+            } else {
+                d_row[off]     = clamp_u8(out_b);
+                d_row[off + 1] = clamp_u8(out_g);
+                d_row[off + 2] = clamp_u8(out_r);
+                d_row[off + 3] = clamp_u8(out_a * 255.0f);
+            }
+        }
+    }
+
+    free(sticker_alpha);
+    free(bg_visited);
+    free(fg_alpha);
+    free(queue);
+    return 1;
+}
+
+MR_EXPORT int mr_apply_local_mask_adjust(
+    const uint8_t* src_bits,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    int mask_type,
+    float x0,
+    float y0,
+    float x1,
+    float y1,
+    float feather,
+    int invert,
+    float d_exp,
+    float d_cont,
+    float d_sat,
+    float d_temp
+) {
+    if (!src_bits || !dst_bits || width <= 0 || height <= 0) return 0;
+    if (mask_type <= 0) {
+        if (src_bits != dst_bits) memcpy(dst_bits, src_bits, (size_t)height * stride);
+        return 1;
+    }
+
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float len2 = dx * dx + dy * dy + 1.0f;
+    float rx = fabsf(dx) > 12.0f ? fabsf(dx) : 12.0f;
+    float ry = fabsf(dy) > 12.0f ? fabsf(dy) : 12.0f;
+    float feath = clamp01(feather) * 0.85f + 0.10f;
+    float exp_m = powf(2.0f, d_exp);
+
+    for (int y = 0; y < height; y++) {
+        const uint8_t* s_row = src_bits + (size_t)y * stride;
+        uint8_t* d_row = dst_bits + (size_t)y * stride;
+        for (int x = 0; x < width; x++) {
+            float w = 0.0f;
+            if (mask_type == 1) {
+                // Linear Graduated Filter: 1.0 at (x0,y0) -> smooth fade -> 0.0 at (x1,y1)
+                float proj = (((float)x - x0) * dx + ((float)y - y0) * dy) / len2;
+                float t = clamp01(1.0f - proj);
+                w = t * t * (3.0f - 2.0f * t);
+            } else if (mask_type == 2) {
+                // Radial Elliptical Spotlight centered at (x0,y0) with radii (rx, ry)
+                float ex = ((float)x - x0) / rx;
+                float ey = ((float)y - y0) / ry;
+                float dist = sqrtf(ex * ex + ey * ey);
+                float inner = 1.0f - feath;
+                float t = clamp01((1.0f + feath * 0.35f - dist) / (feath * 1.35f + 1e-4f));
+                (void)inner;
+                w = t * t * (3.0f - 2.0f * t);
+            }
+            if (invert) w = 1.0f - w;
+
+            int off = x * 4;
+            if (w <= 0.003f) {
+                d_row[off]     = s_row[off];
+                d_row[off + 1] = s_row[off + 1];
+                d_row[off + 2] = s_row[off + 2];
+                d_row[off + 3] = s_row[off + 3];
+                continue;
+            }
+
+            float b = s_row[off]     * (1.0f / 255.0f);
+            float g = s_row[off + 1] * (1.0f / 255.0f);
+            float r = s_row[off + 2] * (1.0f / 255.0f);
+
+            float mr = r, mg = g, mb = b;
+            if (fabsf(d_exp) > 0.005f) {
+                mr *= exp_m; mg *= exp_m; mb *= exp_m;
+            }
+            if (fabsf(d_temp) > 0.005f) {
+                mr *= (1.0f + d_temp * 0.22f);
+                mb *= (1.0f - d_temp * 0.22f);
+            }
+            if (fabsf(d_cont) > 0.005f) {
+                float cs = 1.0f + d_cont * 0.85f;
+                mr = (mr - 0.5f) * cs + 0.5f;
+                mg = (mg - 0.5f) * cs + 0.5f;
+                mb = (mb - 0.5f) * cs + 0.5f;
+            }
+            if (fabsf(d_sat) > 0.005f) {
+                float lum = 0.2126f * mr + 0.7152f * mg + 0.0722f * mb;
+                float ss = 1.0f + d_sat;
+                mr = lum + (mr - lum) * ss;
+                mg = lum + (mg - lum) * ss;
+                mb = lum + (mb - lum) * ss;
+            }
+
+            mr = clamp01(mr); mg = clamp01(mg); mb = clamp01(mb);
+            d_row[off]     = clamp_u8((b * (1.0f - w) + mb * w) * 255.0f);
+            d_row[off + 1] = clamp_u8((g * (1.0f - w) + mg * w) * 255.0f);
+            d_row[off + 2] = clamp_u8((r * (1.0f - w) + mr * w) * 255.0f);
+            d_row[off + 3] = s_row[off + 3];
+        }
+    }
+    return 1;
+}
+
+MR_EXPORT int mr_apply_pro_color_grade_and_lut(
+    const uint8_t* src_bits,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    const float* wheel_16,
+    int has_wheels,
+    const float* sel_36,
+    int has_sel_color,
+    const float* lut3d,
+    int lut_size,
+    float lut_strength
+) {
+    if (!src_bits || !dst_bits || width <= 0 || height <= 0) return 0;
+
+    int do_lut = (lut3d != NULL && lut_size >= 2 && fabsf(lut_strength) > 0.002f);
+    if (!has_wheels && !has_sel_color && !do_lut) {
+        if (src_bits != dst_bits) memcpy(dst_bits, src_bits, (size_t)height * stride);
+        return 1;
+    }
+
+    float sh_dr = 0, sh_dg = 0, sh_db = 0, sh_lum = 0;
+    float md_dr = 0, md_dg = 0, md_db = 0, md_lum = 0;
+    float hi_dr = 0, hi_dg = 0, hi_db = 0, hi_lum = 0;
+    float pivot = 0.50f, soft_p = 1.25f;
+
+    if (has_wheels && wheel_16) {
+        sh_dr = wheel_16[0]; sh_dg = wheel_16[1]; sh_db = wheel_16[2]; sh_lum = wheel_16[3];
+        md_dr = wheel_16[4]; md_dg = wheel_16[5]; md_db = wheel_16[6]; md_lum = wheel_16[7];
+        hi_dr = wheel_16[8]; hi_dg = wheel_16[9]; hi_db = wheel_16[10]; hi_lum = wheel_16[11];
+        float balance  = wheel_16[12]; // -1..+1
+        float blending = clamp01(wheel_16[13]); // 0..1
+        pivot = 0.50f - balance * 0.28f;
+        if (pivot < 0.14f) pivot = 0.14f;
+        if (pivot > 0.86f) pivot = 0.86f;
+        soft_p = 1.90f - blending * 1.20f;
+    }
+
+    float lut_scale = do_lut ? (float)(lut_size - 1) : 0.0f;
+    int lut_max_i   = do_lut ? (lut_size - 2) : 0;
+    size_t lut_n    = do_lut ? (size_t)lut_size : 0;
+    size_t lut_n2   = lut_n * lut_n;
+
+    for (int y = 0; y < height; y++) {
+        const uint8_t* s_row = src_bits + (size_t)y * stride;
+        uint8_t* d_row = dst_bits + (size_t)y * stride;
+
+        for (int x = 0; x < width; x++) {
+            int off = x * 4;
+            uint8_t alpha = s_row[off + 3];
+            if (alpha == 0) {
+                d_row[off] = d_row[off + 1] = d_row[off + 2] = d_row[off + 3] = 0;
+                continue;
+            }
+
+            float b = s_row[off]     * (1.0f / 255.0f);
+            float g = s_row[off + 1] * (1.0f / 255.0f);
+            float r = s_row[off + 2] * (1.0f / 255.0f);
+
+            // 1. 3-Way Color Grading Wheels (Shadows / Midtones / Highlights + Balance + Blending)
+            if (has_wheels && wheel_16) {
+                float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                float u = (lum < pivot)
+                    ? (0.5f * (lum / pivot))
+                    : (0.5f + 0.5f * ((lum - pivot) / (1.0f - pivot + 1e-4f)));
+
+                float s_raw = clamp01(1.0f - u * 1.32f);
+                float h_raw = clamp01((u - 0.24f) * 1.32f);
+                float m_raw = clamp01(1.0f - fabsf(u - 0.5f) * 2.0f);
+
+                float w_sh = powf(s_raw, soft_p);
+                float w_hi = powf(h_raw, soft_p);
+                float w_md = powf(m_raw, soft_p * 0.85f);
+
+                // Smooth extreme toe/shoulder protection so pure black/white stay clean
+                float g_sh = 0.25f + 0.75f * clamp01(lum * 4.0f);
+                float g_hi = 0.30f + 0.70f * clamp01((1.0f - lum) * 3.5f);
+
+                float tr = w_sh * g_sh * sh_dr + w_md * md_dr + w_hi * g_hi * hi_dr;
+                float tg = w_sh * g_sh * sh_dg + w_md * md_dg + w_hi * g_hi * hi_dg;
+                float tb = w_sh * g_sh * sh_db + w_md * md_db + w_hi * g_hi * hi_db;
+                // Preserve luma during chroma wheel tinting; apply explicit zone luma separately
+                float t_lum = 0.2126f * tr + 0.7152f * tg + 0.0722f * tb;
+                float dlum  = w_sh * sh_lum + w_md * md_lum + w_hi * hi_lum;
+
+                r = clamp01(r + (tr - t_lum) + dlum);
+                g = clamp01(g + (tg - t_lum) + dlum);
+                b = clamp01(b + (tb - t_lum) + dlum);
+            }
+
+            // 2. Photoshop 9-Band Selective Color (Reds, Yellows, Greens, Cyans, Blues, Magentas, Whites, Neutrals, Blacks)
+            if (has_sel_color && sel_36) {
+                float max_c = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                float min_c = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                float mid_c = r + g + b - max_c - min_c;
+
+                float bw[9];
+                bw[0] = (r >= g && r >= b) ? (max_c - mid_c) : 0.0f;                 // Reds
+                bw[1] = (b <= r && b <= g) ? (mid_c - min_c) : 0.0f;                 // Yellows
+                bw[2] = (g >= r && g >= b) ? (max_c - mid_c) : 0.0f;                 // Greens
+                bw[3] = (r <= g && r <= b) ? (mid_c - min_c) : 0.0f;                 // Cyans
+                bw[4] = (b >= r && b >= g) ? (max_c - mid_c) : 0.0f;                 // Blues
+                bw[5] = (g <= r && g <= b) ? (mid_c - min_c) : 0.0f;                 // Magentas
+                bw[6] = (min_c > 0.5f) ? ((min_c - 0.5f) * 2.0f) : 0.0f;             // Whites
+                bw[7] = clamp01(1.0f - (fabsf(max_c - 0.5f) + fabsf(min_c - 0.5f))); // Neutrals
+                bw[8] = (max_c < 0.5f) ? ((0.5f - max_c) * 2.0f) : 0.0f;             // Blacks
+
+                float tot_c = 0.0f, tot_m = 0.0f, tot_y = 0.0f, tot_k = 0.0f;
+                for (int k = 0; k < 9; k++) {
+                    float wk = bw[k];
+                    if (wk > 0.001f) {
+                        const float* sp = sel_36 + k * 4;
+                        tot_c += wk * sp[0];
+                        tot_m += wk * sp[1];
+                        tot_y += wk * sp[2];
+                        tot_k += wk * sp[3];
+                    }
+                }
+
+                float sc = tot_c + tot_k;
+                float sm = tot_m + tot_k;
+                float sy = tot_y + tot_k;
+                if (fabsf(sc) > 0.001f) {
+                    r += (sc > 0.0f) ? (-sc * (0.28f + 0.72f * r) * 0.72f) : ((-sc) * (0.28f + 0.72f * (1.0f - r)) * 0.72f);
+                }
+                if (fabsf(sm) > 0.001f) {
+                    g += (sm > 0.0f) ? (-sm * (0.28f + 0.72f * g) * 0.72f) : ((-sm) * (0.28f + 0.72f * (1.0f - g)) * 0.72f);
+                }
+                if (fabsf(sy) > 0.001f) {
+                    b += (sy > 0.0f) ? (-sy * (0.28f + 0.72f * b) * 0.72f) : ((-sy) * (0.28f + 0.72f * (1.0f - b)) * 0.72f);
+                }
+                r = clamp01(r);
+                g = clamp01(g);
+                b = clamp01(b);
+            }
+
+            // 3. 3D .cube LUT Trilinear Interpolation
+            if (do_lut) {
+                float rf = clamp01(r) * lut_scale;
+                float gf = clamp01(g) * lut_scale;
+                float bf = clamp01(b) * lut_scale;
+                int r0 = (int)rf; if (r0 > lut_max_i) r0 = lut_max_i;
+                int g0 = (int)gf; if (g0 > lut_max_i) g0 = lut_max_i;
+                int b0 = (int)bf; if (b0 > lut_max_i) b0 = lut_max_i;
+                float fr = rf - (float)r0;
+                float fg = gf - (float)g0;
+                float fb = bf - (float)b0;
+
+                const float* c000 = lut3d + ((b0 * lut_n2) + (g0 * lut_n) + r0) * 3;
+                const float* c100 = c000 + 3;
+                const float* c010 = c000 + lut_n * 3;
+                const float* c110 = c010 + 3;
+                const float* c001 = c000 + lut_n2 * 3;
+                const float* c101 = c001 + 3;
+                const float* c011 = c001 + lut_n * 3;
+                const float* c111 = c011 + 3;
+
+                float ifr = 1.0f - fr, ifg = 1.0f - fg, ifb = 1.0f - fb;
+                float w000 = ifr * ifg * ifb;
+                float w100 = fr  * ifg * ifb;
+                float w010 = ifr * fg  * ifb;
+                float w110 = fr  * fg  * ifb;
+                float w001 = ifr * ifg * fb;
+                float w101 = fr  * ifg * fb;
+                float w011 = ifr * fg  * fb;
+                float w111 = fr  * fg  * fb;
+
+                float lr = c000[0]*w000 + c100[0]*w100 + c010[0]*w010 + c110[0]*w110 +
+                           c001[0]*w001 + c101[0]*w101 + c011[0]*w011 + c111[0]*w111;
+                float lg = c000[1]*w000 + c100[1]*w100 + c010[1]*w010 + c110[1]*w110 +
+                           c001[1]*w001 + c101[1]*w101 + c011[1]*w011 + c111[1]*w111;
+                float lb = c000[2]*w000 + c100[2]*w100 + c010[2]*w010 + c110[2]*w110 +
+                           c001[2]*w001 + c101[2]*w101 + c011[2]*w011 + c111[2]*w111;
+
+                r = clamp01(r + (lr - r) * lut_strength);
+                g = clamp01(g + (lg - g) * lut_strength);
+                b = clamp01(b + (lb - b) * lut_strength);
+            }
+
+            d_row[off]     = clamp_u8(b * 255.0f);
+            d_row[off + 1] = clamp_u8(g * 255.0f);
+            d_row[off + 2] = clamp_u8(r * 255.0f);
+            d_row[off + 3] = alpha;
+        }
+    }
+    return 1;
+}
+
+MR_EXPORT int mr_apply_local_mask_v2(
+    const uint8_t* src_bits,
+    const uint8_t* ref_bits,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    int mask_type,
+    const float* mask_cfg,
+    const float* adj_cfg
+) {
+    if (!src_bits || !dst_bits || !mask_cfg || !adj_cfg || width <= 0 || height <= 0) return 0;
+    if (mask_type <= 0) {
+        if (src_bits != dst_bits) memcpy(dst_bits, src_bits, (size_t)height * stride);
+        return 1;
+    }
+    const uint8_t* sample_bits = ref_bits ? ref_bits : src_bits;
+
+    float x0      = mask_cfg[0];
+    float y0      = mask_cfg[1];
+    float x1      = mask_cfg[2];
+    float y1      = mask_cfg[3];
+    float feather = clamp01(mask_cfg[4]);
+    int invert    = mask_cfg[5] > 0.5f;
+    float lum_min = clamp01(mask_cfg[6]);
+    float lum_max = clamp01(mask_cfg[7]);
+    float tr_c    = mask_cfg[8];
+    float tg_c    = mask_cfg[9];
+    float tb_c    = mask_cfg[10];
+    float col_tol = clamp01(mask_cfg[11]);
+    int show_tint = mask_cfg[12] > 0.5f;
+
+    if (lum_max < lum_min) {
+        float tmp = lum_min; lum_min = lum_max; lum_max = tmp;
+    }
+
+    float d_exp  = adj_cfg[0];
+    float d_cont = adj_cfg[1];
+    float d_sat  = adj_cfg[2];
+    float d_temp = adj_cfg[3];
+    float d_hue  = adj_cfg[4];
+
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float len2 = dx * dx + dy * dy + 1.0f;
+    float rx = fabsf(dx) > 12.0f ? fabsf(dx) : 12.0f;
+    float ry = fabsf(dy) > 12.0f ? fabsf(dy) : 12.0f;
+    float feath_g = feather * 0.85f + 0.10f;
+    float lum_soft = 0.03f + feather * 0.30f;
+    float col_inner = col_tol * 0.44f;
+    float col_outer = col_inner + 0.035f + feather * 0.28f;
+    float exp_m = powf(2.0f, d_exp);
+
+    for (int y = 0; y < height; y++) {
+        const uint8_t* s_row = src_bits + (size_t)y * stride;
+        const uint8_t* r_row = sample_bits + (size_t)y * stride;
+        uint8_t* d_row = dst_bits + (size_t)y * stride;
+
+        for (int x = 0; x < width; x++) {
+            int off = x * 4;
+            float w = 0.0f;
+
+            if (mask_type == 1) {
+                float proj = (((float)x - x0) * dx + ((float)y - y0) * dy) / len2;
+                float t = clamp01(1.0f - proj);
+                w = t * t * (3.0f - 2.0f * t);
+            } else if (mask_type == 2) {
+                float ex = ((float)x - x0) / rx;
+                float ey = ((float)y - y0) / ry;
+                float dist = sqrtf(ex * ex + ey * ey);
+                float t = clamp01((1.0f + feath_g * 0.35f - dist) / (feath_g * 1.35f + 1e-4f));
+                w = t * t * (3.0f - 2.0f * t);
+            } else if (mask_type == 3) {
+                // Luminosity Range Mask
+                float rb = r_row[off]     * (1.0f / 255.0f);
+                float rg = r_row[off + 1] * (1.0f / 255.0f);
+                float rr = r_row[off + 2] * (1.0f / 255.0f);
+                float lum = 0.2126f * rr + 0.7152f * rg + 0.0722f * rb;
+                float w_lo = (lum_min <= 0.002f) ? 1.0f : clamp01((lum - (lum_min - lum_soft)) / (lum_soft + 1e-4f));
+                float w_hi = (lum_max >= 0.998f) ? 1.0f : clamp01(((lum_max + lum_soft) - lum) / (lum_soft + 1e-4f));
+                float t = w_lo * w_hi;
+                w = t * t * (3.0f - 2.0f * t);
+            } else if (mask_type == 4) {
+                // Smart Eyedropper Perceptual Color Range Mask
+                float rb = r_row[off]     * (1.0f / 255.0f);
+                float rg = r_row[off + 1] * (1.0f / 255.0f);
+                float rr = r_row[off + 2] * (1.0f / 255.0f);
+                float dr = rr - tr_c;
+                float dg = rg - tg_c;
+                float db = rb - tb_c;
+                float rmean = (rr + tr_c) * 0.5f;
+                float dist = sqrtf(((2.0f + rmean) * dr * dr + 4.0f * dg * dg + (3.0f - rmean) * db * db) * (1.0f / 9.0f));
+                float t = clamp01((col_outer - dist) / (col_outer - col_inner + 1e-4f));
+                w = t * t * (3.0f - 2.0f * t);
+            }
+
+            if (invert) w = 1.0f - w;
+
+            if (w <= 0.003f) {
+                d_row[off]     = s_row[off];
+                d_row[off + 1] = s_row[off + 1];
+                d_row[off + 2] = s_row[off + 2];
+                d_row[off + 3] = s_row[off + 3];
+                continue;
+            }
+
+            float b = s_row[off]     * (1.0f / 255.0f);
+            float g = s_row[off + 1] * (1.0f / 255.0f);
+            float r = s_row[off + 2] * (1.0f / 255.0f);
+
+            float mr = r, mg = g, mb = b;
+            if (fabsf(d_exp) > 0.005f) {
+                mr *= exp_m; mg *= exp_m; mb *= exp_m;
+            }
+            if (fabsf(d_temp) > 0.005f) {
+                mr *= (1.0f + d_temp * 0.24f);
+                mb *= (1.0f - d_temp * 0.24f);
+            }
+            if (fabsf(d_cont) > 0.005f) {
+                float cs = 1.0f + d_cont * 0.85f;
+                mr = (mr - 0.5f) * cs + 0.5f;
+                mg = (mg - 0.5f) * cs + 0.5f;
+                mb = (mb - 0.5f) * cs + 0.5f;
+            }
+            if (fabsf(d_hue) > 0.25f) {
+                float h_v, s_v, l_v;
+                rgb_to_hsl(clamp01(mr), clamp01(mg), clamp01(mb), &h_v, &s_v, &l_v);
+                h_v += d_hue;
+                while (h_v < 0.0f) h_v += 360.0f;
+                while (h_v >= 360.0f) h_v -= 360.0f;
+                hsl_to_rgb(h_v, s_v, l_v, &mr, &mg, &mb);
+            }
+            if (fabsf(d_sat) > 0.005f) {
+                float lum = 0.2126f * mr + 0.7152f * mg + 0.0722f * mb;
+                float ss = 1.0f + d_sat;
+                mr = lum + (mr - lum) * ss;
+                mg = lum + (mg - lum) * ss;
+                mb = lum + (mb - lum) * ss;
+            }
+
+            mr = clamp01(mr); mg = clamp01(mg); mb = clamp01(mb);
+            float ob = b * (1.0f - w) + mb * w;
+            float og = g * (1.0f - w) + mg * w;
+            float or_c = r * (1.0f - w) + mr * w;
+
+            // Optional Lightroom-style Ruby-Red Selection Mask Preview
+            if (show_tint) {
+                float ov = w * 0.58f;
+                or_c = or_c * (1.0f - ov) + 1.0f * ov;
+                og   = og   * (1.0f - ov) + 0.14f * ov;
+                ob   = ob   * (1.0f - ov) + 0.30f * ov;
+            }
+
+            d_row[off]     = clamp_u8(ob * 255.0f);
+            d_row[off + 1] = clamp_u8(og * 255.0f);
+            d_row[off + 2] = clamp_u8(or_c * 255.0f);
+            d_row[off + 3] = s_row[off + 3];
+        }
+    }
+    return 1;
+}
+
+MR_EXPORT int mr_apply_local_mask_v3(
+    const uint8_t* src_bits,
+    const uint8_t* ref_bits,
+    const uint8_t* brush_mask_bits,
+    int brush_mask_stride,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    int mask_type,
+    const float* mask_cfg,
+    const float* adj_cfg
+) {
+    if (!src_bits || !dst_bits || !mask_cfg || !adj_cfg || width <= 0 || height <= 0) return 0;
+    if (mask_type <= 0) {
+        if (src_bits != dst_bits) memcpy(dst_bits, src_bits, (size_t)height * stride);
+        return 1;
+    }
+
+    float d_exp     = adj_cfg[0];
+    float d_cont    = adj_cfg[1];
+    float d_sat     = adj_cfg[2];
+    float d_temp    = adj_cfg[3];
+    float d_hue     = adj_cfg[4];
+    float d_clarity = adj_cfg[5];
+    float d_sharpen = adj_cfg[6];
+    float d_blur    = adj_cfg[7];
+
+    int need_spatial = (fabsf(d_clarity) > 0.008f || d_sharpen > 0.008f || d_blur > 0.008f);
+    uint8_t* snap = NULL;
+    const uint8_t* read_src = src_bits;
+    if (need_spatial && src_bits == dst_bits) {
+        snap = (uint8_t*)malloc((size_t)height * (size_t)stride);
+        if (!snap) return 0;
+        memcpy(snap, src_bits, (size_t)height * (size_t)stride);
+        read_src = snap;
+    }
+    const uint8_t* sample_bits = (ref_bits && ref_bits != dst_bits) ? ref_bits : read_src;
+
+    float x0      = mask_cfg[0];
+    float y0      = mask_cfg[1];
+    float x1      = mask_cfg[2];
+    float y1      = mask_cfg[3];
+    float feather = clamp01(mask_cfg[4]);
+    int invert    = mask_cfg[5] > 0.5f;
+    float lum_min = clamp01(mask_cfg[6]);
+    float lum_max = clamp01(mask_cfg[7]);
+    float tr_c    = mask_cfg[8];
+    float tg_c    = mask_cfg[9];
+    float tb_c    = mask_cfg[10];
+    float col_tol = clamp01(mask_cfg[11]);
+    int show_tint = mask_cfg[12] > 0.5f;
+
+    if (lum_max < lum_min) {
+        float tmp = lum_min; lum_min = lum_max; lum_max = tmp;
+    }
+
+    float dx = x1 - x0;
+    float dy = y1 - y0;
+    float len2 = dx * dx + dy * dy + 1.0f;
+    float rx = fabsf(dx) > 12.0f ? fabsf(dx) : 12.0f;
+    float ry = fabsf(dy) > 12.0f ? fabsf(dy) : 12.0f;
+    float feath_g = feather * 0.85f + 0.10f;
+    float lum_soft = 0.03f + feather * 0.30f;
+    float col_inner = col_tol * 0.44f;
+    float col_outer = col_inner + 0.035f + feather * 0.28f;
+    float exp_m = powf(2.0f, d_exp);
+
+    static const int bk_x[12] = { -1, 1, 0, 0, -2, 2, -2, 2, -3, 3, 0, 0 };
+    static const int bk_y[12] = { 0, 0, -1, 1, -2, -2, 2, 2, 0, 0, -3, 3 };
+    int blur_step = (int)(1.0f + d_blur * 2.5f);
+
+    for (int y = 0; y < height; y++) {
+        const uint8_t* s_row = read_src + (size_t)y * stride;
+        const uint8_t* r_row = sample_bits + (size_t)y * stride;
+        const uint8_t* m_row = (brush_mask_bits != NULL) ? (brush_mask_bits + (size_t)y * brush_mask_stride) : NULL;
+        uint8_t* d_row = dst_bits + (size_t)y * stride;
+
+        int ym1 = y > 0 ? y - 1 : 0;
+        int yp1 = y < height - 1 ? y + 1 : height - 1;
+        int ym2 = y > 2 ? y - 2 : 0;
+        int yp2 = y < height - 3 ? y + 2 : height - 1;
+        int ym7 = y > 7 ? y - 7 : 0;
+        int yp7 = y < height - 8 ? y + 7 : height - 1;
+
+        for (int x = 0; x < width; x++) {
+            int off = x * 4;
+            float w = 0.0f;
+
+            if (mask_type == 1) {
+                float proj = (((float)x - x0) * dx + ((float)y - y0) * dy) / len2;
+                float t = clamp01(1.0f - proj);
+                w = t * t * (3.0f - 2.0f * t);
+            } else if (mask_type == 2) {
+                float ex = ((float)x - x0) / rx;
+                float ey = ((float)y - y0) / ry;
+                float dist = sqrtf(ex * ex + ey * ey);
+                float t = clamp01((1.0f + feath_g * 0.35f - dist) / (feath_g * 1.35f + 1e-4f));
+                w = t * t * (3.0f - 2.0f * t);
+            } else if (mask_type == 3) {
+                float rb = r_row[off]     * (1.0f / 255.0f);
+                float rg = r_row[off + 1] * (1.0f / 255.0f);
+                float rr = r_row[off + 2] * (1.0f / 255.0f);
+                float lum = 0.2126f * rr + 0.7152f * rg + 0.0722f * rb;
+                float w_lo = (lum_min <= 0.002f) ? 1.0f : clamp01((lum - (lum_min - lum_soft)) / (lum_soft + 1e-4f));
+                float w_hi = (lum_max >= 0.998f) ? 1.0f : clamp01(((lum_max + lum_soft) - lum) / (lum_soft + 1e-4f));
+                float t = w_lo * w_hi;
+                w = t * t * (3.0f - 2.0f * t);
+            } else if (mask_type == 4) {
+                float rb = r_row[off]     * (1.0f / 255.0f);
+                float rg = r_row[off + 1] * (1.0f / 255.0f);
+                float rr = r_row[off + 2] * (1.0f / 255.0f);
+                float dr = rr - tr_c;
+                float dg = rg - tg_c;
+                float db = rb - tb_c;
+                float rmean = (rr + tr_c) * 0.5f;
+                float dist = sqrtf(((2.0f + rmean) * dr * dr + 4.0f * dg * dg + (3.0f - rmean) * db * db) * (1.0f / 9.0f));
+                float t = clamp01((col_outer - dist) / (col_outer - col_inner + 1e-4f));
+                w = t * t * (3.0f - 2.0f * t);
+            } else if (mask_type == 5 && m_row != NULL) {
+                w = m_row[x] * (1.0f / 255.0f);
+            }
+
+            if (invert) w = 1.0f - w;
+
+            if (w <= 0.003f) {
+                d_row[off]     = s_row[off];
+                d_row[off + 1] = s_row[off + 1];
+                d_row[off + 2] = s_row[off + 2];
+                d_row[off + 3] = s_row[off + 3];
+                continue;
+            }
+
+            float b = s_row[off]     * (1.0f / 255.0f);
+            float g = s_row[off + 1] * (1.0f / 255.0f);
+            float r = s_row[off + 2] * (1.0f / 255.0f);
+
+            float mr = r, mg = g, mb = b;
+
+            // Optional Local Bokeh Softening (background blur)
+            if (d_blur > 0.008f) {
+                float sb = (float)s_row[off], sg = (float)s_row[off + 1], sr = (float)s_row[off + 2];
+                for (int k = 0; k < 12; k++) {
+                    int nx = x + bk_x[k] * blur_step;
+                    int ny = y + bk_y[k] * blur_step;
+                    if (nx < 0) nx = 0; else if (nx >= width) nx = width - 1;
+                    if (ny < 0) ny = 0; else if (ny >= height) ny = height - 1;
+                    const uint8_t* np = read_src + (size_t)ny * stride + nx * 4;
+                    sb += np[0]; sg += np[1]; sr += np[2];
+                }
+                float bm = clamp01(d_blur * 0.92f);
+                mb = mb * (1.0f - bm) + (sb * (1.0f / (13.0f * 255.0f))) * bm;
+                mg = mg * (1.0f - bm) + (sg * (1.0f / (13.0f * 255.0f))) * bm;
+                mr = mr * (1.0f - bm) + (sr * (1.0f / (13.0f * 255.0f))) * bm;
+            }
+
+            // Optional Local Midtone Clarity
+            if (fabsf(d_clarity) > 0.008f) {
+                int xm7 = x > 7 ? x - 7 : 0;
+                int xp7 = x < width - 8 ? x + 7 : width - 1;
+                const uint8_t* pN  = read_src + (size_t)ym7 * stride + x * 4;
+                const uint8_t* pS  = read_src + (size_t)yp7 * stride + x * 4;
+                const uint8_t* pW  = s_row + xm7 * 4;
+                const uint8_t* pE  = s_row + xp7 * 4;
+                const uint8_t* pNW = read_src + (size_t)ym7 * stride + xm7 * 4;
+                const uint8_t* pNE = read_src + (size_t)ym7 * stride + xp7 * 4;
+                const uint8_t* pSW = read_src + (size_t)yp7 * stride + xm7 * 4;
+                const uint8_t* pSE = read_src + (size_t)yp7 * stride + xp7 * 4;
+                float wb = (pN[0] + pS[0] + pW[0] + pE[0] + pNW[0] + pNE[0] + pSW[0] + pSE[0]) * (1.0f / (8.0f * 255.0f));
+                float wg = (pN[1] + pS[1] + pW[1] + pE[1] + pNW[1] + pNE[1] + pSW[1] + pSE[1]) * (1.0f / (8.0f * 255.0f));
+                float wr = (pN[2] + pS[2] + pW[2] + pE[2] + pNW[2] + pNE[2] + pSW[2] + pSE[2]) * (1.0f / (8.0f * 255.0f));
+                float lum01 = clamp01(0.2126f * mr + 0.7152f * mg + 0.0722f * mb);
+                float c_amt = d_clarity * 0.72f * (0.28f + 0.72f * 4.0f * lum01 * (1.0f - lum01));
+                mb += (mb - wb) * c_amt;
+                mg += (mg - wg) * c_amt;
+                mr += (mr - wr) * c_amt;
+            }
+
+            // Optional Local Luminance Anti-Halo Multi-Scale Smart Sharpen
+            if (d_sharpen > 0.008f) {
+                int xm1 = x > 0 ? x - 1 : 0;
+                int xp1 = x < width - 1 ? x + 1 : width - 1;
+                int xm2 = x > 2 ? x - 2 : 0;
+                int xp2 = x < width - 3 ? x + 2 : width - 1;
+
+                const uint8_t* uN = read_src + (size_t)ym1 * stride + x * 4;
+                const uint8_t* uS = read_src + (size_t)yp1 * stride + x * 4;
+                const uint8_t* uW = s_row + xm1 * 4;
+                const uint8_t* uE = s_row + xp1 * 4;
+                float l1 = (
+                    0.2126f * (uN[2] + uS[2] + uW[2] + uE[2]) +
+                    0.7152f * (uN[1] + uS[1] + uW[1] + uE[1]) +
+                    0.0722f * (uN[0] + uS[0] + uW[0] + uE[0])
+                ) * (1.0f / (4.0f * 255.0f));
+
+                const uint8_t* mN  = read_src + (size_t)ym2 * stride + x * 4;
+                const uint8_t* mS  = read_src + (size_t)yp2 * stride + x * 4;
+                const uint8_t* mW  = s_row + xm2 * 4;
+                const uint8_t* mE  = s_row + xp2 * 4;
+                const uint8_t* mNW = read_src + (size_t)ym2 * stride + xm2 * 4;
+                const uint8_t* mNE = read_src + (size_t)ym2 * stride + xp2 * 4;
+                const uint8_t* mSW = read_src + (size_t)yp2 * stride + xm2 * 4;
+                const uint8_t* mSE = read_src + (size_t)yp2 * stride + xp2 * 4;
+                float l2 = (
+                    0.2126f * (mN[2] + mS[2] + mW[2] + mE[2] + mNW[2] + mNE[2] + mSW[2] + mSE[2]) +
+                    0.7152f * (mN[1] + mS[1] + mW[1] + mE[1] + mNW[1] + mNE[1] + mSW[1] + mSE[1]) +
+                    0.0722f * (mN[0] + mS[0] + mW[0] + mE[0] + mNW[0] + mNE[0] + mSW[0] + mSE[0])
+                ) * (1.0f / (8.0f * 255.0f));
+
+                float lc = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                float d1 = lc - l1;
+                float d2 = lc - l2;
+                float emag = fabsf(d2) + 0.6f * fabsf(d1);
+                float gate = clamp01((emag - 0.008f) * 45.0f);
+                float raw_dl = (d1 * 1.45f + d2 * 0.72f) * d_sharpen * gate;
+                float max_h = 0.08f + d_sharpen * 0.06f;
+                float dl = tanhf(raw_dl / max_h) * max_h;
+                mr += dl; mg += dl; mb += dl;
+            }
+
+            if (fabsf(d_exp) > 0.005f) {
+                mr *= exp_m; mg *= exp_m; mb *= exp_m;
+            }
+            if (fabsf(d_temp) > 0.005f) {
+                mr *= (1.0f + d_temp * 0.24f);
+                mb *= (1.0f - d_temp * 0.24f);
+            }
+            if (fabsf(d_cont) > 0.005f) {
+                float cs = 1.0f + d_cont * 0.85f;
+                mr = (mr - 0.5f) * cs + 0.5f;
+                mg = (mg - 0.5f) * cs + 0.5f;
+                mb = (mb - 0.5f) * cs + 0.5f;
+            }
+            if (fabsf(d_hue) > 0.25f) {
+                float h_v, s_v, l_v;
+                rgb_to_hsl(clamp01(mr), clamp01(mg), clamp01(mb), &h_v, &s_v, &l_v);
+                h_v += d_hue;
+                while (h_v < 0.0f) h_v += 360.0f;
+                while (h_v >= 360.0f) h_v -= 360.0f;
+                hsl_to_rgb(h_v, s_v, l_v, &mr, &mg, &mb);
+            }
+            if (fabsf(d_sat) > 0.005f) {
+                float lum = 0.2126f * mr + 0.7152f * mg + 0.0722f * mb;
+                float ss = 1.0f + d_sat;
+                mr = lum + (mr - lum) * ss;
+                mg = lum + (mg - lum) * ss;
+                mb = lum + (mb - lum) * ss;
+            }
+
+            mr = clamp01(mr); mg = clamp01(mg); mb = clamp01(mb);
+            float ob   = b * (1.0f - w) + mb * w;
+            float og   = g * (1.0f - w) + mg * w;
+            float or_c = r * (1.0f - w) + mr * w;
+
+            if (show_tint) {
+                float ov = w * 0.56f;
+                or_c = or_c * (1.0f - ov) + 1.0f * ov;
+                og   = og   * (1.0f - ov) + 0.14f * ov;
+                ob   = ob   * (1.0f - ov) + 0.30f * ov;
+            }
+
+            d_row[off]     = clamp_u8(ob * 255.0f);
+            d_row[off + 1] = clamp_u8(og * 255.0f);
+            d_row[off + 2] = clamp_u8(or_c * 255.0f);
+            d_row[off + 3] = s_row[off + 3];
+        }
+    }
+
+    free(snap);
+    return 1;
+}
+
+MR_EXPORT int mr_apply_clipping_warning(
+    uint8_t* bits,
+    int width,
+    int height,
+    int stride,
+    int hi_thresh,
+    int lo_thresh
+) {
+    if (!bits || width <= 0 || height <= 0) return 0;
+    for (int y = 0; y < height; y++) {
+        uint8_t* row = bits + (size_t)y * stride;
+        for (int x = 0; x < width; x++) {
+            int off = x * 4;
+            if (row[off + 3] < 16) continue;
+            int b = row[off], g = row[off + 1], r = row[off + 2];
+            int stripe = (((x + y) >> 2) & 1);
+            if (r >= hi_thresh || g >= hi_thresh || b >= hi_thresh) {
+                if (stripe) {
+                    row[off]     = 42;
+                    row[off + 1] = 28;
+                    row[off + 2] = 255;
+                } else {
+                    row[off]     = (uint8_t)(b * 0.35f + 25.0f);
+                    row[off + 1] = (uint8_t)(g * 0.30f + 18.0f);
+                    row[off + 2] = 255;
+                }
+            } else if (r <= lo_thresh && g <= lo_thresh && b <= lo_thresh) {
+                if (stripe) {
+                    row[off]     = 255;
+                    row[off + 1] = 132;
+                    row[off + 2] = 28;
+                } else {
+                    row[off]     = 235;
+                    row[off + 1] = 88;
+                    row[off + 2] = 20;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static inline float lanczos3_w(float x) {
+    float ax = fabsf(x);
+    if (ax < 1e-5f) return 1.0f;
+    if (ax >= 3.0f) return 0.0f;
+    float pix = 3.14159265f * ax;
+    return (sinf(pix) / pix) * (sinf(pix * (1.0f / 3.0f)) / (pix * (1.0f / 3.0f)));
+}
+
+MR_EXPORT int mr_upscale_2x_edge_hd(
+    const uint8_t* src_bits,
+    uint8_t* dst_bits,
+    int src_w,
+    int src_h,
+    int src_stride,
+    int dst_stride,
+    float detail_boost
+) {
+    if (!src_bits || !dst_bits || src_w <= 1 || src_h <= 1) return 0;
+    int dst_w = src_w * 2;
+    int dst_h = src_h * 2;
+
+    // Separable Pass 1: Horizontal 2x Ringing-Clamped Lanczos-3 (src_w x src_h -> dst_w x src_h)
+    float* tmp_h = (float*)malloc((size_t)dst_w * (size_t)src_h * 4 * sizeof(float));
+    if (!tmp_h) return 0;
+
+    // Precompute exact 6-tap Lanczos-3 weights for subpixel offsets -0.25 and +0.25
+    float hw[2][6];
+    for (int phase = 0; phase < 2; phase++) {
+        float off_f = (phase == 0) ? -0.25f : 0.25f;
+        float wsum = 0.0f;
+        for (int k = 0; k < 6; k++) {
+            hw[phase][k] = lanczos3_w((float)(k - 2) - off_f);
+            wsum += hw[phase][k];
+        }
+        for (int k = 0; k < 6; k++) hw[phase][k] /= wsum;
+    }
+
+    for (int y = 0; y < src_h; y++) {
+        const uint8_t* srow = src_bits + (size_t)y * src_stride;
+        float* trow = tmp_h + (size_t)y * dst_w * 4;
+        for (int x = 0; x < src_w; x++) {
+            for (int phase = 0; phase < 2; phase++) {
+                float acc[4] = {0, 0, 0, 0};
+                float mn[4] = {255, 255, 255, 255};
+                float mx[4] = {0, 0, 0, 0};
+                for (int k = 0; k < 6; k++) {
+                    int sx = x + (k - 2);
+                    if (sx < 0) sx = 0; else if (sx >= src_w) sx = src_w - 1;
+                    const uint8_t* sp = srow + sx * 4;
+                    float wk = hw[phase][k];
+                    for (int c = 0; c < 4; c++) {
+                        float v = (float)sp[c];
+                        acc[c] += v * wk;
+                        if (k >= 1 && k <= 4) {
+                            if (v < mn[c]) mn[c] = v;
+                            if (v > mx[c]) mx[c] = v;
+                        }
+                    }
+                }
+                float* dp = trow + (x * 2 + phase) * 4;
+                for (int c = 0; c < 4; c++) {
+                    // Anti-ringing clamp to inner 4-neighbor envelope
+                    float v = acc[c];
+                    if (v < mn[c]) v = mn[c];
+                    if (v > mx[c]) v = mx[c];
+                    dp[c] = v;
+                }
+            }
+        }
+    }
+
+    // Separable Pass 2: Vertical 2x Ringing-Clamped Lanczos-3 (dst_w x src_h -> dst_w x dst_h)
+    for (int y = 0; y < src_h; y++) {
+        for (int phase = 0; phase < 2; phase++) {
+            uint8_t* drow = dst_bits + (size_t)(y * 2 + phase) * dst_stride;
+            for (int dx = 0; dx < dst_w; dx++) {
+                float acc[4] = {0, 0, 0, 0};
+                float mn[4] = {255, 255, 255, 255};
+                float mx[4] = {0, 0, 0, 0};
+                for (int k = 0; k < 6; k++) {
+                    int sy = y + (k - 2);
+                    if (sy < 0) sy = 0; else if (sy >= src_h) sy = src_h - 1;
+                    const float* tp = tmp_h + ((size_t)sy * dst_w + dx) * 4;
+                    float wk = hw[phase][k];
+                    for (int c = 0; c < 4; c++) {
+                        float v = tp[c];
+                        acc[c] += v * wk;
+                        if (k >= 1 && k <= 4) {
+                            if (v < mn[c]) mn[c] = v;
+                            if (v > mx[c]) mx[c] = v;
+                        }
+                    }
+                }
+                int off = dx * 4;
+                for (int c = 0; c < 4; c++) {
+                    float v = acc[c];
+                    if (v < mn[c]) v = mn[c];
+                    if (v > mx[c]) v = mx[c];
+                    drow[off + c] = clamp_u8(v);
+                }
+            }
+        }
+    }
+    free(tmp_h);
+
+    // Pass 3: Luminance-Only Edge-Guided Detail Reconstruction for crisp 2x HD finish
+    if (detail_boost > 0.01f) {
+        uint8_t* snap = (uint8_t*)malloc((size_t)dst_h * (size_t)dst_stride);
+        if (snap) {
+            memcpy(snap, dst_bits, (size_t)dst_h * (size_t)dst_stride);
+            float gain = clamp01(detail_boost) * 0.85f;
+            for (int y = 1; y < dst_h - 1; y++) {
+                const uint8_t* s_prev = snap + (size_t)(y - 1) * dst_stride;
+                const uint8_t* s_cur  = snap + (size_t)y * dst_stride;
+                const uint8_t* s_next = snap + (size_t)(y + 1) * dst_stride;
+                uint8_t* drow = dst_bits + (size_t)y * dst_stride;
+                for (int x = 1; x < dst_w - 1; x++) {
+                    int o = x * 4;
+                    float lc = 0.2126f * s_cur[o + 2] + 0.7152f * s_cur[o + 1] + 0.0722f * s_cur[o];
+                    float lavg = (
+                        0.2126f * (s_prev[o + 2] + s_next[o + 2] + s_cur[o - 2] + s_cur[o + 6]) +
+                        0.7152f * (s_prev[o + 1] + s_next[o + 1] + s_cur[o - 3] + s_cur[o + 5]) +
+                        0.0722f * (s_prev[o]     + s_next[o]     + s_cur[o - 4] + s_cur[o + 4])
+                    ) * 0.25f;
+                    float diff = lc - lavg;
+                    float gate = clamp01((fabsf(diff) - 1.5f) * 0.25f);
+                    float dl = tanhf((diff * gain * gate) / 14.0f) * 14.0f;
+                    drow[o]     = clamp_u8((float)s_cur[o]     + dl);
+                    drow[o + 1] = clamp_u8((float)s_cur[o + 1] + dl);
+                    drow[o + 2] = clamp_u8((float)s_cur[o + 2] + dl);
+                }
+            }
+            free(snap);
+        }
+    }
+    return 1;
+}
