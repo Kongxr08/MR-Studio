@@ -2,7 +2,7 @@
 
 **MR Studio (`MR.exe`)** 是一款面向漫画创作、插画渲染、照片暗房精修与动态漫多轨视频剪辑的 **100% 独立 Windows 桌面应用**（支持一键中/英双语切换，零外部依赖）。
 
-> **直接下载绿色便携版（推荐）**：前往本仓库右侧 **[Releases v1.0.0](https://github.com/Kongxr08/MR-Studio/releases/tag/v1.0.0)** 下载 `MR-Portable-Win64.zip`，解压后直接双击 **`MR.exe`** 即可运行（已内置精简 Python 3.13、PyQt5/Qt5、原生 C 加速库与 FFmpeg，无需安装任何环境）。
+> **直接下载绿色便携版（推荐）**：前往本仓库右侧 **[Releases v1.0.0](https://github.com/Kongxr08/MR-Studio/releases/tag/v1.0.0)** 下载 [`MR-Portable-Win64.tar.xz`](https://github.com/Kongxr08/MR-Studio/releases/download/v1.0.0/MR-Portable-Win64.tar.xz)（44.7 MB，Windows 11 右键直接解压，Windows 10 可运行自带命令 `tar -xf MR-Portable-Win64.tar.xz` 或使用 7-Zip/WinRAR 解压），解压后直接双击 **`MR-Studio\MR.exe`** 即可运行（已内置精简 Python 3.13、PyQt5/Qt5、原生 C 加速库与 FFmpeg，无需安装任何环境）。
 
 ---
 
