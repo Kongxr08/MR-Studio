@@ -89,6 +89,80 @@ class MRClipPrewarmThread(QtCore.QThread):
                     self.engine.extract_frame_qimage(path, min(max(0.0, dur - 0.05), t), max_w=960)
 
 
+class MRLatestScrubFrameWorker(QtCore.QThread):
+    """Single-slot debounced async video frame decoder: always decodes ONLY the latest scrubbed
+    timestamp (automatically dropping stale intermediate drag positions) so timeline dragging stays 60 FPS."""
+
+    frameDecoded = QtCore.pyqtSignal(str, float, QtGui.QImage)
+
+    def __init__(self, engine, parent=None):
+        super().__init__(parent)
+        self.engine = engine
+        self._cond = threading.Condition()
+        self._pending = None  # (source_path, timestamp_sec, max_w)
+        self._stop = False
+
+    def request_frame(self, source_path, timestamp_sec, max_w=960):
+        with self._cond:
+            self._pending = (source_path, float(timestamp_sec), int(max_w))
+            self._cond.notify()
+        if not self.isRunning():
+            self._stop = False
+            self.start()
+
+    def stop_worker(self):
+        with self._cond:
+            self._stop = True
+            self._pending = None
+            self._cond.notify_all()
+        if self.isRunning():
+            self.wait(3000)
+
+    def run(self):
+        while True:
+            with self._cond:
+                while not self._stop and self._pending is None:
+                    self._cond.wait(timeout=0.5)
+                if self._stop:
+                    return
+                task = self._pending
+                self._pending = None
+            if task is None:
+                continue
+            path, ts, mw = task
+            if not path or not os.path.exists(path):
+                continue
+            qimg = self.engine.extract_frame_qimage(path, ts, max_w=mw)
+            if qimg is not None and not qimg.isNull():
+                self.frameDecoded.emit(path, ts, qimg)
+
+
+class MRAudioPreviewWarmThread(QtCore.QThread):
+    """Background pre-mixer for synchronized preview WAV so clicking Play starts in 0ms."""
+
+    previewWavReady = QtCore.pyqtSignal(object, str)
+
+    def __init__(self, engine, sig, clips, bgm_path, bgm_vol, bgm_fi, bgm_fo, parent=None):
+        super().__init__(parent)
+        self.engine = engine
+        self.sig = sig
+        self.clips = [c.clone() for c in clips]
+        self.bgm_path = bgm_path
+        self.bgm_vol = float(bgm_vol)
+        self.bgm_fi = float(bgm_fi)
+        self.bgm_fo = float(bgm_fo)
+
+    def run(self):
+        if self.isInterruptionRequested():
+            return
+        wav = self.engine.build_preview_audio_wav(
+            self.clips, self.bgm_path, self.bgm_vol,
+            bgm_fade_in=self.bgm_fi, bgm_fade_out=self.bgm_fo,
+        )
+        if wav and os.path.exists(wav) and not self.isInterruptionRequested():
+            self.previewWavReady.emit(self.sig, wav)
+
+
 class MRVideoExportThread(QtCore.QThread):
     """Non-blocking background video rendering worker so the user can keep drawing while exporting HD/4K MP4."""
 

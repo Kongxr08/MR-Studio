@@ -35,7 +35,13 @@ from .video_engine import (
     write_srt_file,
 )
 from .video_timeline import MultiTrackTimelineWidget
-from .async_workers import MRClipPrewarmThread, MRVideoExportThread
+from .async_workers import (
+    GLOBAL_FRAME_CACHE,
+    MRAudioPreviewWarmThread,
+    MRClipPrewarmThread,
+    MRLatestScrubFrameWorker,
+    MRVideoExportThread,
+)
 
 
 def _apply_preview_chroma_key(src_img, key_mode):
@@ -695,6 +701,14 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self._vret_tool_btns = {}
         self._prewarm_threads = []
         self._export_thread = None
+        self.modified = False
+        self._scrub_worker = MRLatestScrubFrameWorker(self.engine, self)
+        self._scrub_worker.frameDecoded.connect(self._on_async_scrub_frame_ready)
+        self._audio_warm_thread = None
+        self._audio_warm_timer = QtCore.QTimer(self)
+        self._audio_warm_timer.setSingleShot(True)
+        self._audio_warm_timer.setInterval(380)
+        self._audio_warm_timer.timeout.connect(self._start_silent_audio_prewarm)
 
         self._build_ui()
         self._register_nle_shortcuts()
@@ -1849,6 +1863,11 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             self.timeline.canvas.update()
 
     def shutdown_workers(self):
+        self._audio_warm_timer.stop()
+        self._scrub_worker.stop_worker()
+        if self._audio_warm_thread is not None and self._audio_warm_thread.isRunning():
+            self._audio_warm_thread.requestInterruption()
+            self._audio_warm_thread.wait(4000)
         for th in list(self._prewarm_threads):
             if th.isRunning():
                 th.requestInterruption()
@@ -2111,6 +2130,8 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         if len(self._undo_stack) > 30:
             self._undo_stack.pop(0)
         self._redo_stack.clear()
+        self.modified = True
+        self.schedule_silent_audio_prewarm()
 
     def _restore_state(self, st):
         self.stop_playback_if_running()
@@ -2242,7 +2263,7 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             self._populate_inspector()
         self._play_clip_time = src_t
         self._sync_time_widgets()
-        self._refresh_monitor_frame(force_extract=False)
+        self._refresh_monitor_frame(force_extract=False, interactive_scrub=True)
         self.timeline.canvas.selected_v1 = self.selected_idx
         self.timeline.set_playhead(self._global_time)
 
@@ -2308,7 +2329,16 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self._pip_img_cache[key] = processed
         return processed
 
-    def _refresh_monitor_frame(self, force_extract=False):
+    def _on_async_scrub_frame_ready(self, source_path, ts, qimg):
+        clip = self.active_clip()
+        if clip is None or clip.source_path != source_path or qimg.isNull():
+            return
+        if abs(ts - self._play_clip_time) <= 0.16 or self._raw_frame_img.isNull():
+            self._raw_frame_key = (clip.source_path, round(ts, 2))
+            self._raw_frame_img = qimg
+            self._refresh_monitor_frame(force_extract=False, interactive_scrub=False)
+
+    def _refresh_monitor_frame(self, force_extract=False, interactive_scrub=False):
         if not self.clips:
             self.monitor.set_monitor_state(QtGui.QImage(), QtGui.QImage(), None, 0.0, [])
             return
@@ -2321,8 +2351,16 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
 
         cache_key = (clip.source_path, 0.0 if clip.is_image else round(src_t, 2))
         if force_extract or cache_key != self._raw_frame_key or self._raw_frame_img.isNull():
-            self._raw_frame_key = cache_key
-            self._raw_frame_img = self.engine.extract_frame_qimage(clip.source_path, src_t, max_w=960)
+            cached = GLOBAL_FRAME_CACHE.get(clip.source_path, 0.0 if clip.is_image else src_t, 960)
+            if cached is not None and not force_extract:
+                self._raw_frame_key = cache_key
+                self._raw_frame_img = cached
+            elif interactive_scrub and (not clip.is_image) and (not self._raw_frame_img.isNull()) and (not force_extract):
+                # Non-blocking 60fps scrub: display latest cached frame while worker decodes exact newest position!
+                self._scrub_worker.request_frame(clip.source_path, src_t, max_w=960)
+            else:
+                self._raw_frame_key = cache_key
+                self._raw_frame_img = self.engine.extract_frame_qimage(clip.source_path, src_t, max_w=960)
 
         raw_oriented = transform_raw_frame_qimage(self._raw_frame_img, clip)
         clip_start = self._clip_start_time(c_idx)
@@ -2957,6 +2995,41 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             round(self.spin_bgm_fo.value(), 2),
         )
 
+    def schedule_silent_audio_prewarm(self):
+        if not self.clips and not self.bgm_path:
+            return
+        self._audio_warm_timer.start()
+
+    def _start_silent_audio_prewarm(self):
+        if self._playing:
+            return
+        sig = self._audio_mix_signature()
+        if sig == self._audio_cache_sig and self._audio_cache_wav and os.path.exists(self._audio_cache_wav):
+            return
+        if self._audio_warm_thread is not None and self._audio_warm_thread.isRunning():
+            return
+        th = MRAudioPreviewWarmThread(
+            self.engine, sig, self.clips, self.bgm_path,
+            self.slider_bgm_vol.value() / 100.0,
+            float(self.spin_bgm_fi.value()),
+            float(self.spin_bgm_fo.value()),
+            parent=self,
+        )
+        th.previewWavReady.connect(self._on_silent_audio_prewarm_ready)
+        self._audio_warm_thread = th
+        th.start()
+
+    def _on_silent_audio_prewarm_ready(self, sig, wav_path):
+        if sig == self._audio_mix_signature() and wav_path and os.path.exists(wav_path):
+            old_w = self._audio_cache_wav
+            self._audio_cache_sig = sig
+            self._audio_cache_wav = wav_path
+            if old_w and old_w != wav_path and os.path.exists(old_w) and not self._playing:
+                try:
+                    os.remove(old_w)
+                except OSError:
+                    pass
+
     def prepare_sync_audio_preview(self):
         sig = self._audio_mix_signature()
         if sig == self._audio_cache_sig and self._audio_cache_wav and os.path.exists(self._audio_cache_wav):
@@ -3170,6 +3243,7 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+        self.modified = False
         return os.path.exists(path)
 
     def load_mrv_project(self, path):

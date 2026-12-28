@@ -218,6 +218,7 @@ class MRTopBar(QtWidgets.QFrame):
     recentFileSelected = QtCore.pyqtSignal(str)
     pipeToRetouchClicked = QtCore.pyqtSignal()
     pipeToVideoClicked = QtCore.pyqtSignal()
+    shortcutsClicked = QtCore.pyqtSignal()
     langToggleClicked = QtCore.pyqtSignal()
 
     def __init__(self, parent=None):
@@ -405,6 +406,17 @@ class MRTopBar(QtWidgets.QFrame):
         lay.addWidget(self.draw_controls_wrap)
         lay.addStretch(1)
 
+        self.btn_help = QtWidgets.QPushButton("?")
+        self.btn_help.setFixedWidth(26)
+        self.btn_help.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_help.setStyleSheet(
+            "QPushButton { background-color: #232A38; color: #9FD0FF; "
+            "border: 1px solid #3A4B66; border-radius: 5px; padding: 4px 0px; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #2E3D54; color: #FFFFFF; border-color: #5DA2EE; }"
+        )
+        self.btn_help.clicked.connect(self.shortcutsClicked.emit)
+        lay.addWidget(self.btn_help)
+
         self.btn_lang = QtWidgets.QPushButton("EN | 中文")
         self.btn_lang.setCursor(QtCore.Qt.PointingHandCursor)
         self.btn_lang.setStyleSheet(
@@ -547,6 +559,7 @@ class MRTopBar(QtWidgets.QFrame):
         self.btn_pipe_retouch.setToolTip(s["pipe_to_retouch_tip"])
         self.btn_pipe_video.setText(s["pipe_to_video"])
         self.btn_pipe_video.setToolTip(s["pipe_to_video_tip"])
+        self.btn_help.setToolTip(s["help_tip"])
         self.btn_lang.setText(s["lang_btn"])
         self.btn_lang.setToolTip(s["lang_tip"])
 
@@ -1379,6 +1392,12 @@ class MRDrawBottomBar(QtWidgets.QFrame):
         self.lbl_zoom_val.setFixedWidth(44)
         self.lbl_zoom_val.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         self.lbl_zoom_val.setStyleSheet("color: #8E99AD; font-size: 10px; font-weight: bold; border: none;")
+
+        self.lbl_status_info = QtWidgets.QLabel("")
+        self.lbl_status_info.setStyleSheet(
+            "color: #7D8BA3; font-size: 10px; font-family: 'Microsoft YaHei UI', Consolas; border: none;"
+        )
+        lay.addWidget(self.lbl_status_info)
         lay.addWidget(self.lbl_zoom_val)
 
     def _vsep(self):
@@ -1435,6 +1454,18 @@ class MRDrawBottomBar(QtWidgets.QFrame):
     def set_zoom_silent(self, zoom):
         self.lbl_zoom_val.setText(f"{int(round(zoom * 100))}%")
 
+    def set_status_badge(self, text, highlight=False):
+        self.lbl_status_info.setText(text or "")
+        if highlight:
+            self.lbl_status_info.setStyleSheet(
+                "color: #67DCFF; background-color: #16334D; border: 1px solid #358CE0; "
+                "border-radius: 3px; padding: 1px 6px; font-size: 10px; font-weight: bold;"
+            )
+        else:
+            self.lbl_status_info.setStyleSheet(
+                "color: #7D8BA3; font-size: 10px; font-family: 'Microsoft YaHei UI', Consolas; border: none;"
+            )
+
     def retranslate(self, lang):
         self._lang = lang
         s = STRINGS[lang]
@@ -1458,3 +1489,182 @@ class MRDrawBottomBar(QtWidgets.QFrame):
         self.btn_sel_inv.setText(s["draw_sel_inv"])
         self.btn_sel_del.setText(s["draw_sel_del"])
         self.btn_sel_clear.setText(s["draw_sel_none"])
+
+
+
+class MRSliderResetFilter(QtCore.QObject):
+    """Universal event filter: double-clicking ANY QSlider handle/groove snaps it back to its default value
+    while emitting sliderPressed/sliderReleased so Undo stacks and high-res previews stay 100% synchronized."""
+
+    def eventFilter(self, obj, event):
+        if (
+            isinstance(obj, QtWidgets.QSlider)
+            and obj.isEnabled()
+            and event.type() == QtCore.QEvent.MouseButtonDblClick
+            and event.button() == QtCore.Qt.LeftButton
+        ):
+            def_val = obj.property("mr_default_val")
+            if def_val is not None:
+                iv = max(obj.minimum(), min(obj.maximum(), int(def_val)))
+                if obj.value() != iv:
+                    obj.sliderPressed.emit()
+                    obj.setValue(iv)
+                    obj.sliderReleased.emit()
+                return True
+        return super().eventFilter(obj, event)
+
+
+def install_slider_double_click_reset(root_widget):
+    """Attaches MRSliderResetFilter to every QSlider descendant of root_widget, recording initial default values."""
+    flt = getattr(root_widget, "_mr_slider_reset_filter", None)
+    if flt is None:
+        flt = MRSliderResetFilter(root_widget)
+        root_widget._mr_slider_reset_filter = flt
+    count = 0
+    for sld in root_widget.findChildren(QtWidgets.QSlider):
+        if sld.property("mr_default_val") is None:
+            sld.setProperty("mr_default_val", int(sld.value()))
+        sld.removeEventFilter(flt)
+        sld.installEventFilter(flt)
+        count += 1
+    return count
+
+
+class MRShortcutsDialog(QtWidgets.QDialog):
+    """Bilingual 3-Workspace Keyboard Shortcuts & Pro Gestures Quick-Reference Card (F1 / ?)."""
+
+    def __init__(self, lang="zh", active_tab=0, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(self.windowFlags() & ~QtCore.Qt.WindowContextHelpButtonHint)
+        s = STRINGS.get(lang, STRINGS["zh"])
+        is_zh = (lang == "zh")
+        self.setWindowTitle(s["help_dlg_title"])
+        self.resize(620, 490)
+        self.setStyleSheet(
+            "QDialog { background-color: #151821; color: #E6EEF9; }"
+            "QTabWidget::pane { background-color: #1A1E29; border: 1px solid #2C3547; border-radius: 6px; }"
+            "QTabBar::tab { background-color: #12151C; color: #95A4BC; border: 1px solid #272F3F; "
+            "padding: 6px 16px; font-size: 11px; font-weight: bold; border-top-left-radius: 5px; border-top-right-radius: 5px; margin-right: 3px; }"
+            "QTabBar::tab:selected { background-color: #214066; color: #FFFFFF; border-color: #4DA3FF; }"
+        )
+
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+
+        tabs = QtWidgets.QTabWidget(self)
+        draw_rows = (
+            [
+                ("1 / 2 (B) / 4 / 5 / 6", "铅笔 / G笔 / 赛璐璐 / 柔喷枪 / 晕染笔"),
+                ("长按 E (松手弹回) / 点按 E", "临时橡皮（松开自动切回原画笔） / 常驻橡皮"),
+                ("F (再按切换) / G / T", "智能油漆桶 ⇄ 套索铺色 / 45° 网点笔 / 台词气泡"),
+                ("L (再按切换)", "矩形选区 ⇄ 自由套索选区（画笔自动裁切在选区内）"),
+                ("Ctrl+D / Ctrl+Shift+I / Del", "取消选区 / 反选 / 清空选区像素"),
+                ("Ctrl+T (Enter / Esc)", "当前图层或选区内局部自由变形（确认 / 取消）"),
+                ("Shift + 拖拽画笔", "拉出锋利直线（支持对称尺同步）"),
+                ("Space+左键 / R+左键 / M", "抓手平移画布 / 自由旋转画布 / 水平镜像翻转检查"),
+                ("Alt+点击 或 右键 / [ ]", "画布快速吸色 / 减小或增大笔刷直径"),
+                ("双击任意滑杆", "一键将滑杆归零 / 恢复默认值"),
+                ("Ctrl+Z / Ctrl+Y / Ctrl+S", "单层极速撤销 / 重做 / 保存 .mrp 或分层 .psd"),
+            ]
+            if is_zh
+            else [
+                ("1 / 2 (B) / 4 / 5 / 6", "Pencil / G-Pen / Cel Shade / Airbrush / Blender"),
+                ("Hold E (spring-back) / Tap E", "Temporary Eraser (release -> back to brush) / Eraser"),
+                ("F (tap again) / G / T", "Smart Flood Fill ⇄ Lasso Fill / Halftone / Speech Bubble"),
+                ("L (tap again)", "Rectangular Marquee ⇄ Free Lasso Selection"),
+                ("Ctrl+D / Ctrl+Shift+I / Del", "Deselect / Invert Selection / Clear Selected Pixels"),
+                ("Ctrl+T (Enter / Esc)", "Transform Active Layer or Local Selection"),
+                ("Shift + Drag Brush", "Snap Crisp Straight Line"),
+                ("Space+Drag / R+Drag / M", "Pan Canvas / Free Rotate Canvas / Mirror Flip View"),
+                ("Alt+Click or Right-Click / [ ]", "Quick Eyedropper / Decrease or Increase Brush Size"),
+                ("Double-Click Any Slider", "Snap Slider Back to Default Value"),
+                ("Ctrl+Z / Ctrl+Y / Ctrl+S", "COW Fast Undo / Redo / Save .mrp or Layered .psd"),
+            ]
+        )
+
+        ret_rows = (
+            [
+                ("双击照片 或 Z / Ctrl+0", "1:1 (100%) 像素级放大检视 ⇄ 适屏显示"),
+                ("J / S / C", "祛痘污点消除笔 / 仿制图章 (Alt+点击设源点) / 裁剪与透视矫正"),
+                ("双击任意调色滑杆 / 三色轮", "一键将该项参数或色轮归零复位"),
+                ("⫼ 对比 / 按住 ◉ 原图", "左右分屏实时对比 / 按住查看导入原片"),
+                ("⚠ 溢出", "高光过曝红斜纹 (>=253) & 死黑暗部蓝区 (<=2) 实时预警"),
+                ("A / B / C 快照", "一键保存或切换多套含局部手绘蒙版的调色方案"),
+                ("支持打开 .DNG/.CR2/.NEF/.ARW", "原生 C 多核 16-bit Bayer RAW 解码与内嵌高清预览提取"),
+            ]
+            if is_zh
+            else [
+                ("Double-Click Photo or Z / Ctrl+0", "Toggle 1:1 (100%) Pixel Zoom ⇄ Fit to Window"),
+                ("J / S / C", "Spot Heal / Clone Stamp (Alt+Click source) / Crop & Perspective"),
+                ("Double-Click Any Slider / Wheel", "Snap Parameter or Grading Wheel Back to Neutral"),
+                ("⫼ Split / Hold ◉ Orig", "Before/After Split Wipe / Hold to Peek Original"),
+                ("⚠ Clip", "Highlight Red Zebra (>=253) & Shadow Blue Clipping Warning"),
+                ("Snapshots A / B / C", "1-Click Save & Switch Full Grades + Brush Masks"),
+                ("Open .DNG/.CR2/.NEF/.ARW", "Multi-Core Native C 16-bit Bayer RAW Demosaic"),
+            ]
+        )
+
+        vid_rows = (
+            [
+                ("Space 或 K / J / L", "音画同步播放·暂停 / 后退 0.2s / 前进 0.2s"),
+                ("I / O / C (或 Ctrl+B)", "在红针处设入点 / 设出点 / ✂ 分割片段"),
+                ("M / ⚡ 自动打点", "在红针处手动打金色卡点标记 / 自动识别鼓点（时间轴磁吸）"),
+                ("鼠标拖轨道块左右边缘 ↔", "直接修剪 V1 / V2 / T1 片段时长，拖拽 V1 主体直接换序"),
+                ("◐ 洋葱皮逐帧 (剪辑内手绘)", "8 FPS 逐帧手绘动态漫刀光/闪电（自动叠印前后帧青绿影）"),
+                ("双击任意调色/音量滑杆", "一键将滑杆恢复默认值"),
+            ]
+            if is_zh
+            else [
+                ("Space or K / J / L", "Synced Audio Play·Pause / Step -0.2s / Step +0.2s"),
+                ("I / O / C (or Ctrl+B)", "Set Trim In / Set Trim Out / ✂ Split Clip at Playhead"),
+                ("M / ⚡ Auto Beats", "Toggle Golden Beat Marker / Auto-Detect Drum Beats"),
+                ("Drag Clip Left/Right Edge ↔", "Direct Timeline Edge Trim & Drag V1 Body to Reorder"),
+                ("◐ Onion Skin (Draw on Clip)", "8 FPS Frame-by-Frame FX Cel Animation"),
+                ("Double-Click Any Slider", "Snap Slider Back to Default Value"),
+            ]
+        )
+
+        tab_titles = (
+            ("🎨 绘画 Draw", "✨ 修图 Retouch", "🎬 剪辑 Video")
+            if is_zh
+            else ("🎨 Draw Studio", "✨ Retouch Studio", "🎬 Video NLE")
+        )
+        for title, rows in zip(tab_titles, (draw_rows, ret_rows, vid_rows)):
+            tabs.addTab(self._build_table(rows), title)
+        tabs.setCurrentIndex(max(0, min(2, int(active_tab))))
+        lay.addWidget(tabs, 1)
+
+        btn_ok = QtWidgets.QPushButton("OK" if not is_zh else "知道了")
+        btn_ok.setCursor(QtCore.Qt.PointingHandCursor)
+        btn_ok.setFixedWidth(110)
+        btn_ok.setStyleSheet(
+            "QPushButton { background-color: #1F578F; color: #FFFFFF; border: 1px solid #4598EC; "
+            "border-radius: 5px; padding: 6px 14px; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #286EB3; }"
+        )
+        btn_ok.clicked.connect(self.accept)
+        lay.addWidget(btn_ok, 0, QtCore.Qt.AlignRight)
+
+    @staticmethod
+    def _build_table(rows):
+        w = QtWidgets.QWidget()
+        g = QtWidgets.QGridLayout(w)
+        g.setContentsMargins(12, 10, 12, 10)
+        g.setHorizontalSpacing(14)
+        g.setVerticalSpacing(7)
+        for r_idx, (keys, desc) in enumerate(rows):
+            kl = QtWidgets.QLabel(keys)
+            kl.setStyleSheet(
+                "color: #82C8FF; background-color: #121722; border: 1px solid #2D3B52; "
+                "border-radius: 4px; padding: 3px 8px; font-family: Consolas, 'Microsoft YaHei UI'; "
+                "font-size: 10px; font-weight: bold;"
+            )
+            dl = QtWidgets.QLabel(desc)
+            dl.setWordWrap(True)
+            dl.setStyleSheet("color: #DCE6F5; font-size: 11px; border: none;")
+            g.addWidget(kl, r_idx, 0)
+            g.addWidget(dl, r_idx, 1)
+        g.setColumnStretch(1, 1)
+        g.setRowStretch(len(rows), 1)
+        return w

@@ -4,10 +4,103 @@
 #include <math.h>
 
 #ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #define MR_EXPORT __declspec(dllexport)
 #else
 #define MR_EXPORT
 #endif
+
+typedef void (*mr_row_range_fn)(int y_start, int y_end, void* ctx);
+
+#ifdef _WIN32
+typedef struct {
+    mr_row_range_fn fn;
+    void* ctx;
+    int total_rows;
+    int chunk_rows;
+    int num_chunks;
+    volatile LONG next_chunk;
+} mr_tp_job_t;
+
+static VOID CALLBACK mr_tp_work_cb(PTP_CALLBACK_INSTANCE inst, PVOID param, PTP_WORK work) {
+    (void)inst; (void)work;
+    mr_tp_job_t* job = (mr_tp_job_t*)param;
+    for (;;) {
+        LONG idx = InterlockedIncrement(&job->next_chunk) - 1;
+        if (idx >= job->num_chunks) break;
+        int y0 = (int)idx * job->chunk_rows;
+        int y1 = y0 + job->chunk_rows;
+        if (y1 > job->total_rows) y1 = job->total_rows;
+        if (y0 < y1) job->fn(y0, y1, job->ctx);
+    }
+}
+
+static int mr_query_cpu_count(void) {
+    static int cached = 0;
+    if (cached <= 0) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        int n = (int)si.dwNumberOfProcessors;
+        if (n < 1) n = 1;
+        if (n > 16) n = 16;
+        cached = n;
+    }
+    return cached;
+}
+
+static void mr_parallel_for_rows(int total_rows, int min_chunk, mr_row_range_fn fn, void* ctx) {
+    if (total_rows <= 0) return;
+    if (min_chunk < 8) min_chunk = 8;
+    int ncpu = mr_query_cpu_count();
+    if (ncpu <= 1 || total_rows < min_chunk * 2) {
+        fn(0, total_rows, ctx);
+        return;
+    }
+    int n_workers = ncpu;
+    if (total_rows / min_chunk < n_workers) n_workers = total_rows / min_chunk;
+    if (n_workers <= 1) {
+        fn(0, total_rows, ctx);
+        return;
+    }
+    int chunk_rows = (total_rows + (n_workers * 2) - 1) / (n_workers * 2);
+    if (chunk_rows < min_chunk) chunk_rows = min_chunk;
+    int num_chunks = (total_rows + chunk_rows - 1) / chunk_rows;
+
+    mr_tp_job_t job;
+    job.fn = fn;
+    job.ctx = ctx;
+    job.total_rows = total_rows;
+    job.chunk_rows = chunk_rows;
+    job.num_chunks = num_chunks;
+    job.next_chunk = 0;
+
+    PTP_WORK work = CreateThreadpoolWork(mr_tp_work_cb, &job, NULL);
+    if (!work) {
+        fn(0, total_rows, ctx);
+        return;
+    }
+    for (int i = 0; i < n_workers - 1; i++) {
+        SubmitThreadpoolWork(work);
+    }
+    mr_tp_work_cb(NULL, &job, work);
+    WaitForThreadpoolWorkCallbacks(work, FALSE);
+    CloseThreadpoolWork(work);
+}
+#else
+static int mr_query_cpu_count(void) { return 1; }
+static void mr_parallel_for_rows(int total_rows, int min_chunk, mr_row_range_fn fn, void* ctx) {
+    (void)min_chunk;
+    if (total_rows > 0) fn(0, total_rows, ctx);
+}
+#endif
+
+MR_EXPORT int mr_get_parallel_worker_count(void) {
+    return mr_query_cpu_count();
+}
 
 static inline float clamp01(float v) {
     return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
@@ -73,58 +166,30 @@ static inline void hsl_to_rgb(float h, float s, float l, float* r_out, float* g_
     *b_out = hue2rgb(p, q, hk - 1.0f / 3.0f);
 }
 
-MR_EXPORT int mr_process_photo_pipeline(
-    const uint8_t* src_bits,
-    uint8_t* dst_bits,
-    int width,
-    int height,
-    int stride,
-    const uint8_t* lut_rgb,
-    const float* hsl_lut,
-    const float* params
-) {
-    if (!src_bits || !dst_bits || width <= 0 || height <= 0) return 0;
+typedef struct {
+    const uint8_t* src_bits;
+    uint8_t* work_base;
+    int width, height, stride;
+    const uint8_t *lut_b, *lut_g, *lut_r;
+    const float* hsl_lut;
+    float exposure, contrast, highlights, shadows, whites, blacks;
+    float vibrance, saturation, dehaze, exp_mult;
+    int do_tone, do_color, has_hsl;
+} mr_pipe_p1_ctx_t;
 
-    const uint8_t* lut_b = lut_rgb;
-    const uint8_t* lut_g = lut_rgb + 256;
-    const uint8_t* lut_r = lut_rgb + 512;
+static void mr_pipe_pass1_rows(int y0, int y1, void* p_ctx) {
+    const mr_pipe_p1_ctx_t* c = (const mr_pipe_p1_ctx_t*)p_ctx;
+    int width = c->width, stride = c->stride;
+    int do_tone = c->do_tone, do_color = c->do_color, has_hsl = c->has_hsl;
+    float exposure = c->exposure, contrast = c->contrast, highlights = c->highlights;
+    float shadows = c->shadows, whites = c->whites, blacks = c->blacks;
+    float vibrance = c->vibrance, saturation = c->saturation, dehaze = c->dehaze, exp_mult = c->exp_mult;
+    const uint8_t *lut_b = c->lut_b, *lut_g = c->lut_g, *lut_r = c->lut_r;
+    const float* hsl_lut = c->hsl_lut;
 
-    float exposure   = params[0];
-    float contrast   = params[1];
-    float highlights = params[2];
-    float shadows    = params[3];
-    float whites     = params[4];
-    float blacks     = params[5];
-    float vibrance   = params[6];
-    float saturation = params[7];
-    float dehaze     = params[8];
-    float skin_smooth= params[9];
-    float clarity    = params[10];
-    float sharpen    = params[11];
-    float denoise    = params[12];
-    float vignette   = params[13];
-    float grain      = params[14];
-    int has_hsl      = params[15] > 0.5f;
-
-    float exp_mult = powf(2.0f, exposure);
-    int do_tone = fabsf(exposure) > 0.005f || fabsf(contrast) > 0.005f ||
-                  fabsf(highlights) > 0.005f || fabsf(shadows) > 0.005f ||
-                  fabsf(whites) > 0.005f || fabsf(blacks) > 0.005f ||
-                  fabsf(dehaze) > 0.005f;
-    int do_color = has_hsl || fabsf(vibrance) > 0.005f || fabsf(saturation) > 0.005f;
-    int do_spatial = skin_smooth > 0.01f || denoise > 0.01f || fabsf(clarity) > 0.01f ||
-                     sharpen > 0.01f || fabsf(vignette) > 0.01f || grain > 0.01f;
-
-    uint8_t* work_base = dst_bits;
-    if (do_spatial) {
-        work_base = (uint8_t*)malloc((size_t)height * (size_t)stride);
-        if (!work_base) return 0;
-    }
-
-    // Pass 1: Tone mapping, Dehaze, Recovery, Curves/WB LUT & 8-Band HSL
-    for (int y = 0; y < height; y++) {
-        const uint8_t* s_row = src_bits + (size_t)y * stride;
-        uint8_t* w_row = work_base + (size_t)y * stride;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t* s_row = c->src_bits + (size_t)y * stride;
+        uint8_t* w_row = c->work_base + (size_t)y * stride;
         for (int x = 0; x < width; x++) {
             int off = x * 4;
             float b = s_row[off]     * (1.0f / 255.0f);
@@ -229,21 +294,29 @@ MR_EXPORT int mr_process_photo_pipeline(
             w_row[off + 3] = a;
         }
     }
+}
 
-    if (!do_spatial) return 1;
+typedef struct {
+    const uint8_t* work_base;
+    uint8_t* dst_bits;
+    int width, height, stride;
+    float skin_smooth, denoise, clarity, sharpen, vignette, grain;
+    float smooth_amt, inv_2sigma2, half_w, half_h, inv_diag2;
+} mr_pipe_p2_ctx_t;
 
-    // Pass 2: Edge-Preserving Skin Smooth / Denoise, Clarity, Sharpen, Vignette, Film Grain
-    float smooth_amt = skin_smooth > denoise * 0.85f ? skin_smooth : denoise * 0.85f;
-    float sigma_c = 26.0f + smooth_amt * 44.0f;
-    float inv_2sigma2 = 1.0f / (2.0f * sigma_c * sigma_c);
-    float half_w = width * 0.5f;
-    float half_h = height * 0.5f;
-    float inv_diag2 = 1.0f / (half_w * half_w + half_h * half_h + 1.0f);
-
+static void mr_pipe_pass2_rows(int y0, int y1, void* p_ctx) {
+    const mr_pipe_p2_ctx_t* c = (const mr_pipe_p2_ctx_t*)p_ctx;
+    const uint8_t* work_base = c->work_base;
+    uint8_t* dst_bits = c->dst_bits;
+    int width = c->width, height = c->height, stride = c->stride;
+    float skin_smooth = c->skin_smooth, denoise = c->denoise, clarity = c->clarity;
+    float sharpen = c->sharpen, vignette = c->vignette, grain = c->grain;
+    float smooth_amt = c->smooth_amt, inv_2sigma2 = c->inv_2sigma2;
+    float half_w = c->half_w, half_h = c->half_h, inv_diag2 = c->inv_diag2;
     static const int off_x12[12] = { -2, 2, 0, 0, -4, 4, 0, 0, -3, 3, -3, 3 };
     static const int off_y12[12] = { 0, 0, -2, 2, 0, 0, -4, 4, -3, -3, 3, 3 };
 
-    for (int y = 0; y < height; y++) {
+    for (int y = y0; y < y1; y++) {
         const uint8_t* c_row = work_base + (size_t)y * stride;
         uint8_t* d_row = dst_bits + (size_t)y * stride;
         int ym1 = y > 0 ? y - 1 : 0;
@@ -316,7 +389,6 @@ MR_EXPORT int mr_process_photo_pipeline(
             }
 
             if (sharpen > 0.01f) {
-                // Luminance-Only Anti-Halo Multi-Scale Smart Sharpen (Lab-L equivalent: zero color-fringe ringing!)
                 int xm1 = x > 0 ? x - 1 : 0;
                 int xp1 = x < width - 1 ? x + 1 : width - 1;
                 int xm2 = x > 2 ? x - 2 : 0;
@@ -358,7 +430,6 @@ MR_EXPORT int mr_process_photo_pipeline(
                 float d2 = lc - l2;
                 float emag = fabsf(d2) + 0.6f * fabsf(d1);
                 float gate = clamp01((emag - 2.0f) * (1.0f / 5.5f));
-                // Smooth tanh rolloff preserves fine leaf veins while completely eliminating harsh white/black border halos!
                 float raw_add = (d1 * 1.15f + d2 * 0.55f) * sharpen * gate;
                 float max_h = 18.0f + sharpen * 12.0f;
                 float dl = tanhf(raw_add / max_h) * max_h;
@@ -398,6 +469,80 @@ MR_EXPORT int mr_process_photo_pipeline(
             d_row[off + 3] = a;
         }
     }
+}
+
+MR_EXPORT int mr_process_photo_pipeline(
+    const uint8_t* src_bits,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    const uint8_t* lut_rgb,
+    const float* hsl_lut,
+    const float* params
+) {
+    if (!src_bits || !dst_bits || width <= 0 || height <= 0) return 0;
+
+    const uint8_t* lut_b = lut_rgb;
+    const uint8_t* lut_g = lut_rgb + 256;
+    const uint8_t* lut_r = lut_rgb + 512;
+
+    float exposure   = params[0];
+    float contrast   = params[1];
+    float highlights = params[2];
+    float shadows    = params[3];
+    float whites     = params[4];
+    float blacks     = params[5];
+    float vibrance   = params[6];
+    float saturation = params[7];
+    float dehaze     = params[8];
+    float skin_smooth= params[9];
+    float clarity    = params[10];
+    float sharpen    = params[11];
+    float denoise    = params[12];
+    float vignette   = params[13];
+    float grain      = params[14];
+    int has_hsl      = params[15] > 0.5f;
+
+    float exp_mult = powf(2.0f, exposure);
+    int do_tone = fabsf(exposure) > 0.005f || fabsf(contrast) > 0.005f ||
+                  fabsf(highlights) > 0.005f || fabsf(shadows) > 0.005f ||
+                  fabsf(whites) > 0.005f || fabsf(blacks) > 0.005f ||
+                  fabsf(dehaze) > 0.005f;
+    int do_color = has_hsl || fabsf(vibrance) > 0.005f || fabsf(saturation) > 0.005f;
+    int do_spatial = skin_smooth > 0.01f || denoise > 0.01f || fabsf(clarity) > 0.01f ||
+                     sharpen > 0.01f || fabsf(vignette) > 0.01f || grain > 0.01f;
+
+    uint8_t* work_base = dst_bits;
+    if (do_spatial) {
+        work_base = (uint8_t*)malloc((size_t)height * (size_t)stride);
+        if (!work_base) return 0;
+    }
+
+    mr_pipe_p1_ctx_t p1 = {
+        src_bits, work_base, width, height, stride,
+        lut_b, lut_g, lut_r, hsl_lut,
+        exposure, contrast, highlights, shadows, whites, blacks,
+        vibrance, saturation, dehaze, exp_mult,
+        do_tone, do_color, has_hsl
+    };
+    mr_parallel_for_rows(height, 32, mr_pipe_pass1_rows, &p1);
+
+    if (!do_spatial) return 1;
+
+    float smooth_amt = skin_smooth > denoise * 0.85f ? skin_smooth : denoise * 0.85f;
+    float sigma_c = 26.0f + smooth_amt * 44.0f;
+    float inv_2sigma2 = 1.0f / (2.0f * sigma_c * sigma_c);
+    float half_w = width * 0.5f;
+    float half_h = height * 0.5f;
+    float inv_diag2 = 1.0f / (half_w * half_w + half_h * half_h + 1.0f);
+
+    mr_pipe_p2_ctx_t p2 = {
+        work_base, dst_bits, width, height, stride,
+        skin_smooth, denoise, clarity, sharpen, vignette, grain,
+        smooth_amt, inv_2sigma2, half_w, half_h, inv_diag2
+    };
+    mr_parallel_for_rows(height, 24, mr_pipe_pass2_rows, &p2);
 
     free(work_base);
     return 1;
@@ -1089,53 +1234,33 @@ MR_EXPORT int mr_apply_local_mask_adjust(
     return 1;
 }
 
-MR_EXPORT int mr_apply_pro_color_grade_and_lut(
-    const uint8_t* src_bits,
-    uint8_t* dst_bits,
-    int width,
-    int height,
-    int stride,
-    const float* wheel_16,
-    int has_wheels,
-    const float* sel_36,
-    int has_sel_color,
-    const float* lut3d,
-    int lut_size,
-    float lut_strength
-) {
-    if (!src_bits || !dst_bits || width <= 0 || height <= 0) return 0;
+typedef struct {
+    const uint8_t* src_bits;
+    uint8_t* dst_bits;
+    int width, stride, has_wheels, has_sel_color, do_lut, lut_max_i;
+    const float *wheel_16, *sel_36, *lut3d;
+    float sh_dr, sh_dg, sh_db, sh_lum;
+    float md_dr, md_dg, md_db, md_lum;
+    float hi_dr, hi_dg, hi_db, hi_lum;
+    float pivot, soft_p, lut_scale, lut_strength;
+    size_t lut_n, lut_n2;
+} mr_grade_lut_ctx_t;
 
-    int do_lut = (lut3d != NULL && lut_size >= 2 && fabsf(lut_strength) > 0.002f);
-    if (!has_wheels && !has_sel_color && !do_lut) {
-        if (src_bits != dst_bits) memcpy(dst_bits, src_bits, (size_t)height * stride);
-        return 1;
-    }
+static void mr_grade_lut_rows(int y0, int y1, void* p_ctx) {
+    const mr_grade_lut_ctx_t* c = (const mr_grade_lut_ctx_t*)p_ctx;
+    int width = c->width, stride = c->stride;
+    int has_wheels = c->has_wheels, has_sel_color = c->has_sel_color, do_lut = c->do_lut;
+    const float *wheel_16 = c->wheel_16, *sel_36 = c->sel_36, *lut3d = c->lut3d;
+    float sh_dr = c->sh_dr, sh_dg = c->sh_dg, sh_db = c->sh_db, sh_lum = c->sh_lum;
+    float md_dr = c->md_dr, md_dg = c->md_dg, md_db = c->md_db, md_lum = c->md_lum;
+    float hi_dr = c->hi_dr, hi_dg = c->hi_dg, hi_db = c->hi_db, hi_lum = c->hi_lum;
+    float pivot = c->pivot, soft_p = c->soft_p, lut_scale = c->lut_scale, lut_strength = c->lut_strength;
+    int lut_max_i = c->lut_max_i;
+    size_t lut_n = c->lut_n, lut_n2 = c->lut_n2;
 
-    float sh_dr = 0, sh_dg = 0, sh_db = 0, sh_lum = 0;
-    float md_dr = 0, md_dg = 0, md_db = 0, md_lum = 0;
-    float hi_dr = 0, hi_dg = 0, hi_db = 0, hi_lum = 0;
-    float pivot = 0.50f, soft_p = 1.25f;
-
-    if (has_wheels && wheel_16) {
-        sh_dr = wheel_16[0]; sh_dg = wheel_16[1]; sh_db = wheel_16[2]; sh_lum = wheel_16[3];
-        md_dr = wheel_16[4]; md_dg = wheel_16[5]; md_db = wheel_16[6]; md_lum = wheel_16[7];
-        hi_dr = wheel_16[8]; hi_dg = wheel_16[9]; hi_db = wheel_16[10]; hi_lum = wheel_16[11];
-        float balance  = wheel_16[12]; // -1..+1
-        float blending = clamp01(wheel_16[13]); // 0..1
-        pivot = 0.50f - balance * 0.28f;
-        if (pivot < 0.14f) pivot = 0.14f;
-        if (pivot > 0.86f) pivot = 0.86f;
-        soft_p = 1.90f - blending * 1.20f;
-    }
-
-    float lut_scale = do_lut ? (float)(lut_size - 1) : 0.0f;
-    int lut_max_i   = do_lut ? (lut_size - 2) : 0;
-    size_t lut_n    = do_lut ? (size_t)lut_size : 0;
-    size_t lut_n2   = lut_n * lut_n;
-
-    for (int y = 0; y < height; y++) {
-        const uint8_t* s_row = src_bits + (size_t)y * stride;
-        uint8_t* d_row = dst_bits + (size_t)y * stride;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t* s_row = c->src_bits + (size_t)y * stride;
+        uint8_t* d_row = c->dst_bits + (size_t)y * stride;
 
         for (int x = 0; x < width; x++) {
             int off = x * 4;
@@ -1149,7 +1274,6 @@ MR_EXPORT int mr_apply_pro_color_grade_and_lut(
             float g = s_row[off + 1] * (1.0f / 255.0f);
             float r = s_row[off + 2] * (1.0f / 255.0f);
 
-            // 1. 3-Way Color Grading Wheels (Shadows / Midtones / Highlights + Balance + Blending)
             if (has_wheels && wheel_16) {
                 float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
                 float u = (lum < pivot)
@@ -1164,14 +1288,12 @@ MR_EXPORT int mr_apply_pro_color_grade_and_lut(
                 float w_hi = powf(h_raw, soft_p);
                 float w_md = powf(m_raw, soft_p * 0.85f);
 
-                // Smooth extreme toe/shoulder protection so pure black/white stay clean
                 float g_sh = 0.25f + 0.75f * clamp01(lum * 4.0f);
                 float g_hi = 0.30f + 0.70f * clamp01((1.0f - lum) * 3.5f);
 
                 float tr = w_sh * g_sh * sh_dr + w_md * md_dr + w_hi * g_hi * hi_dr;
                 float tg = w_sh * g_sh * sh_dg + w_md * md_dg + w_hi * g_hi * hi_dg;
                 float tb = w_sh * g_sh * sh_db + w_md * md_db + w_hi * g_hi * hi_db;
-                // Preserve luma during chroma wheel tinting; apply explicit zone luma separately
                 float t_lum = 0.2126f * tr + 0.7152f * tg + 0.0722f * tb;
                 float dlum  = w_sh * sh_lum + w_md * md_lum + w_hi * hi_lum;
 
@@ -1180,22 +1302,21 @@ MR_EXPORT int mr_apply_pro_color_grade_and_lut(
                 b = clamp01(b + (tb - t_lum) + dlum);
             }
 
-            // 2. Photoshop 9-Band Selective Color (Reds, Yellows, Greens, Cyans, Blues, Magentas, Whites, Neutrals, Blacks)
             if (has_sel_color && sel_36) {
                 float max_c = r > g ? (r > b ? r : b) : (g > b ? g : b);
                 float min_c = r < g ? (r < b ? r : b) : (g < b ? g : b);
                 float mid_c = r + g + b - max_c - min_c;
 
                 float bw[9];
-                bw[0] = (r >= g && r >= b) ? (max_c - mid_c) : 0.0f;                 // Reds
-                bw[1] = (b <= r && b <= g) ? (mid_c - min_c) : 0.0f;                 // Yellows
-                bw[2] = (g >= r && g >= b) ? (max_c - mid_c) : 0.0f;                 // Greens
-                bw[3] = (r <= g && r <= b) ? (mid_c - min_c) : 0.0f;                 // Cyans
-                bw[4] = (b >= r && b >= g) ? (max_c - mid_c) : 0.0f;                 // Blues
-                bw[5] = (g <= r && g <= b) ? (mid_c - min_c) : 0.0f;                 // Magentas
-                bw[6] = (min_c > 0.5f) ? ((min_c - 0.5f) * 2.0f) : 0.0f;             // Whites
-                bw[7] = clamp01(1.0f - (fabsf(max_c - 0.5f) + fabsf(min_c - 0.5f))); // Neutrals
-                bw[8] = (max_c < 0.5f) ? ((0.5f - max_c) * 2.0f) : 0.0f;             // Blacks
+                bw[0] = (r >= g && r >= b) ? (max_c - mid_c) : 0.0f;
+                bw[1] = (b <= r && b <= g) ? (mid_c - min_c) : 0.0f;
+                bw[2] = (g >= r && g >= b) ? (max_c - mid_c) : 0.0f;
+                bw[3] = (r <= g && r <= b) ? (mid_c - min_c) : 0.0f;
+                bw[4] = (b >= r && b >= g) ? (max_c - mid_c) : 0.0f;
+                bw[5] = (g <= r && g <= b) ? (mid_c - min_c) : 0.0f;
+                bw[6] = (min_c > 0.5f) ? ((min_c - 0.5f) * 2.0f) : 0.0f;
+                bw[7] = clamp01(1.0f - (fabsf(max_c - 0.5f) + fabsf(min_c - 0.5f)));
+                bw[8] = (max_c < 0.5f) ? ((0.5f - max_c) * 2.0f) : 0.0f;
 
                 float tot_c = 0.0f, tot_m = 0.0f, tot_y = 0.0f, tot_k = 0.0f;
                 for (int k = 0; k < 9; k++) {
@@ -1226,7 +1347,6 @@ MR_EXPORT int mr_apply_pro_color_grade_and_lut(
                 b = clamp01(b);
             }
 
-            // 3. 3D .cube LUT Trilinear Interpolation
             if (do_lut) {
                 float rf = clamp01(r) * lut_scale;
                 float gf = clamp01(g) * lut_scale;
@@ -1275,6 +1395,62 @@ MR_EXPORT int mr_apply_pro_color_grade_and_lut(
             d_row[off + 3] = alpha;
         }
     }
+}
+
+MR_EXPORT int mr_apply_pro_color_grade_and_lut(
+    const uint8_t* src_bits,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    const float* wheel_16,
+    int has_wheels,
+    const float* sel_36,
+    int has_sel_color,
+    const float* lut3d,
+    int lut_size,
+    float lut_strength
+) {
+    if (!src_bits || !dst_bits || width <= 0 || height <= 0) return 0;
+
+    int do_lut = (lut3d != NULL && lut_size >= 2 && fabsf(lut_strength) > 0.002f);
+    if (!has_wheels && !has_sel_color && !do_lut) {
+        if (src_bits != dst_bits) memcpy(dst_bits, src_bits, (size_t)height * stride);
+        return 1;
+    }
+
+    float sh_dr = 0, sh_dg = 0, sh_db = 0, sh_lum = 0;
+    float md_dr = 0, md_dg = 0, md_db = 0, md_lum = 0;
+    float hi_dr = 0, hi_dg = 0, hi_db = 0, hi_lum = 0;
+    float pivot = 0.50f, soft_p = 1.25f;
+
+    if (has_wheels && wheel_16) {
+        sh_dr = wheel_16[0]; sh_dg = wheel_16[1]; sh_db = wheel_16[2]; sh_lum = wheel_16[3];
+        md_dr = wheel_16[4]; md_dg = wheel_16[5]; md_db = wheel_16[6]; md_lum = wheel_16[7];
+        hi_dr = wheel_16[8]; hi_dg = wheel_16[9]; hi_db = wheel_16[10]; hi_lum = wheel_16[11];
+        float balance  = wheel_16[12];
+        float blending = clamp01(wheel_16[13]);
+        pivot = 0.50f - balance * 0.28f;
+        if (pivot < 0.14f) pivot = 0.14f;
+        if (pivot > 0.86f) pivot = 0.86f;
+        soft_p = 1.90f - blending * 1.20f;
+    }
+
+    float lut_scale = do_lut ? (float)(lut_size - 1) : 0.0f;
+    int lut_max_i   = do_lut ? (lut_size - 2) : 0;
+    size_t lut_n    = do_lut ? (size_t)lut_size : 0;
+    size_t lut_n2   = lut_n * lut_n;
+
+    mr_grade_lut_ctx_t ctx = {
+        src_bits, dst_bits, width, stride, has_wheels, has_sel_color, do_lut, lut_max_i,
+        wheel_16, sel_36, lut3d,
+        sh_dr, sh_dg, sh_db, sh_lum,
+        md_dr, md_dg, md_db, md_lum,
+        hi_dr, hi_dg, hi_db, hi_lum,
+        pivot, soft_p, lut_scale, lut_strength,
+        lut_n, lut_n2
+    };
+    mr_parallel_for_rows(height, 32, mr_grade_lut_rows, &ctx);
     return 1;
 }
 
@@ -1762,6 +1938,118 @@ static inline float lanczos3_w(float x) {
     return (sinf(pix) / pix) * (sinf(pix * (1.0f / 3.0f)) / (pix * (1.0f / 3.0f)));
 }
 
+typedef struct {
+    const uint8_t* src_bits;
+    float* tmp_h;
+    uint8_t* dst_bits;
+    const uint8_t* snap;
+    int src_w, src_h, dst_w, dst_h, src_stride, dst_stride;
+    float hw[2][6];
+    float gain;
+} mr_up2x_ctx_t;
+
+static void mr_up2x_horiz_rows(int y0, int y1, void* p_ctx) {
+    const mr_up2x_ctx_t* c = (const mr_up2x_ctx_t*)p_ctx;
+    int src_w = c->src_w, dst_w = c->dst_w, src_stride = c->src_stride;
+    for (int y = y0; y < y1; y++) {
+        const uint8_t* srow = c->src_bits + (size_t)y * src_stride;
+        float* trow = c->tmp_h + (size_t)y * dst_w * 4;
+        for (int x = 0; x < src_w; x++) {
+            for (int phase = 0; phase < 2; phase++) {
+                float acc[4] = {0, 0, 0, 0};
+                float mn[4] = {255, 255, 255, 255};
+                float mx[4] = {0, 0, 0, 0};
+                for (int k = 0; k < 6; k++) {
+                    int sx = x + (k - 2);
+                    if (sx < 0) sx = 0; else if (sx >= src_w) sx = src_w - 1;
+                    const uint8_t* sp = srow + sx * 4;
+                    float wk = c->hw[phase][k];
+                    for (int ch = 0; ch < 4; ch++) {
+                        float v = (float)sp[ch];
+                        acc[ch] += v * wk;
+                        if (k >= 1 && k <= 4) {
+                            if (v < mn[ch]) mn[ch] = v;
+                            if (v > mx[ch]) mx[ch] = v;
+                        }
+                    }
+                }
+                float* dp = trow + (x * 2 + phase) * 4;
+                for (int ch = 0; ch < 4; ch++) {
+                    float v = acc[ch];
+                    if (v < mn[ch]) v = mn[ch];
+                    if (v > mx[ch]) v = mx[ch];
+                    dp[ch] = v;
+                }
+            }
+        }
+    }
+}
+
+static void mr_up2x_vert_rows(int y0, int y1, void* p_ctx) {
+    const mr_up2x_ctx_t* c = (const mr_up2x_ctx_t*)p_ctx;
+    int src_h = c->src_h, dst_w = c->dst_w, dst_stride = c->dst_stride;
+    for (int y = y0; y < y1; y++) {
+        for (int phase = 0; phase < 2; phase++) {
+            uint8_t* drow = c->dst_bits + (size_t)(y * 2 + phase) * dst_stride;
+            for (int dx = 0; dx < dst_w; dx++) {
+                float acc[4] = {0, 0, 0, 0};
+                float mn[4] = {255, 255, 255, 255};
+                float mx[4] = {0, 0, 0, 0};
+                for (int k = 0; k < 6; k++) {
+                    int sy = y + (k - 2);
+                    if (sy < 0) sy = 0; else if (sy >= src_h) sy = src_h - 1;
+                    const float* tp = c->tmp_h + ((size_t)sy * dst_w + dx) * 4;
+                    float wk = c->hw[phase][k];
+                    for (int ch = 0; ch < 4; ch++) {
+                        float v = tp[ch];
+                        acc[ch] += v * wk;
+                        if (k >= 1 && k <= 4) {
+                            if (v < mn[ch]) mn[ch] = v;
+                            if (v > mx[ch]) mx[ch] = v;
+                        }
+                    }
+                }
+                int off = dx * 4;
+                for (int ch = 0; ch < 4; ch++) {
+                    float v = acc[ch];
+                    if (v < mn[ch]) v = mn[ch];
+                    if (v > mx[ch]) v = mx[ch];
+                    drow[off + ch] = clamp_u8(v);
+                }
+            }
+        }
+    }
+}
+
+static void mr_up2x_detail_rows(int y0, int y1, void* p_ctx) {
+    const mr_up2x_ctx_t* c = (const mr_up2x_ctx_t*)p_ctx;
+    int dst_w = c->dst_w, dst_h = c->dst_h, dst_stride = c->dst_stride;
+    float gain = c->gain;
+    int ys = y0 < 1 ? 1 : y0;
+    int ye = y1 > dst_h - 1 ? dst_h - 1 : y1;
+    for (int y = ys; y < ye; y++) {
+        const uint8_t* s_prev = c->snap + (size_t)(y - 1) * dst_stride;
+        const uint8_t* s_cur  = c->snap + (size_t)y * dst_stride;
+        const uint8_t* s_next = c->snap + (size_t)(y + 1) * dst_stride;
+        uint8_t* drow = c->dst_bits + (size_t)y * dst_stride;
+        for (int x = 1; x < dst_w - 1; x++) {
+            int o = x * 4;
+            float lc = 0.2126f * s_cur[o + 2] + 0.7152f * s_cur[o + 1] + 0.0722f * s_cur[o];
+            float lavg = (
+                0.2126f * (s_prev[o + 2] + s_next[o + 2] + s_cur[o - 2] + s_cur[o + 6]) +
+                0.7152f * (s_prev[o + 1] + s_next[o + 1] + s_cur[o - 3] + s_cur[o + 5]) +
+                0.0722f * (s_prev[o]     + s_next[o]     + s_cur[o - 4] + s_cur[o + 4])
+            ) * 0.25f;
+            float diff = lc - lavg;
+            float gate = clamp01((fabsf(diff) - 1.5f) * 0.25f);
+            float dl = tanhf((diff * gain * gate) / 14.0f) * 14.0f;
+            drow[o]     = clamp_u8((float)s_cur[o]     + dl);
+            drow[o + 1] = clamp_u8((float)s_cur[o + 1] + dl);
+            drow[o + 2] = clamp_u8((float)s_cur[o + 2] + dl);
+        }
+    }
+}
+
 MR_EXPORT int mr_upscale_2x_edge_hd(
     const uint8_t* src_bits,
     uint8_t* dst_bits,
@@ -1775,117 +2063,39 @@ MR_EXPORT int mr_upscale_2x_edge_hd(
     int dst_w = src_w * 2;
     int dst_h = src_h * 2;
 
-    // Separable Pass 1: Horizontal 2x Ringing-Clamped Lanczos-3 (src_w x src_h -> dst_w x src_h)
     float* tmp_h = (float*)malloc((size_t)dst_w * (size_t)src_h * 4 * sizeof(float));
     if (!tmp_h) return 0;
 
-    // Precompute exact 6-tap Lanczos-3 weights for subpixel offsets -0.25 and +0.25
-    float hw[2][6];
+    mr_up2x_ctx_t ctx;
+    ctx.src_bits = src_bits;
+    ctx.tmp_h = tmp_h;
+    ctx.dst_bits = dst_bits;
+    ctx.snap = NULL;
+    ctx.src_w = src_w; ctx.src_h = src_h;
+    ctx.dst_w = dst_w; ctx.dst_h = dst_h;
+    ctx.src_stride = src_stride; ctx.dst_stride = dst_stride;
+    ctx.gain = clamp01(detail_boost) * 0.85f;
+
     for (int phase = 0; phase < 2; phase++) {
         float off_f = (phase == 0) ? -0.25f : 0.25f;
         float wsum = 0.0f;
         for (int k = 0; k < 6; k++) {
-            hw[phase][k] = lanczos3_w((float)(k - 2) - off_f);
-            wsum += hw[phase][k];
+            ctx.hw[phase][k] = lanczos3_w((float)(k - 2) - off_f);
+            wsum += ctx.hw[phase][k];
         }
-        for (int k = 0; k < 6; k++) hw[phase][k] /= wsum;
+        for (int k = 0; k < 6; k++) ctx.hw[phase][k] /= wsum;
     }
 
-    for (int y = 0; y < src_h; y++) {
-        const uint8_t* srow = src_bits + (size_t)y * src_stride;
-        float* trow = tmp_h + (size_t)y * dst_w * 4;
-        for (int x = 0; x < src_w; x++) {
-            for (int phase = 0; phase < 2; phase++) {
-                float acc[4] = {0, 0, 0, 0};
-                float mn[4] = {255, 255, 255, 255};
-                float mx[4] = {0, 0, 0, 0};
-                for (int k = 0; k < 6; k++) {
-                    int sx = x + (k - 2);
-                    if (sx < 0) sx = 0; else if (sx >= src_w) sx = src_w - 1;
-                    const uint8_t* sp = srow + sx * 4;
-                    float wk = hw[phase][k];
-                    for (int c = 0; c < 4; c++) {
-                        float v = (float)sp[c];
-                        acc[c] += v * wk;
-                        if (k >= 1 && k <= 4) {
-                            if (v < mn[c]) mn[c] = v;
-                            if (v > mx[c]) mx[c] = v;
-                        }
-                    }
-                }
-                float* dp = trow + (x * 2 + phase) * 4;
-                for (int c = 0; c < 4; c++) {
-                    // Anti-ringing clamp to inner 4-neighbor envelope
-                    float v = acc[c];
-                    if (v < mn[c]) v = mn[c];
-                    if (v > mx[c]) v = mx[c];
-                    dp[c] = v;
-                }
-            }
-        }
-    }
-
-    // Separable Pass 2: Vertical 2x Ringing-Clamped Lanczos-3 (dst_w x src_h -> dst_w x dst_h)
-    for (int y = 0; y < src_h; y++) {
-        for (int phase = 0; phase < 2; phase++) {
-            uint8_t* drow = dst_bits + (size_t)(y * 2 + phase) * dst_stride;
-            for (int dx = 0; dx < dst_w; dx++) {
-                float acc[4] = {0, 0, 0, 0};
-                float mn[4] = {255, 255, 255, 255};
-                float mx[4] = {0, 0, 0, 0};
-                for (int k = 0; k < 6; k++) {
-                    int sy = y + (k - 2);
-                    if (sy < 0) sy = 0; else if (sy >= src_h) sy = src_h - 1;
-                    const float* tp = tmp_h + ((size_t)sy * dst_w + dx) * 4;
-                    float wk = hw[phase][k];
-                    for (int c = 0; c < 4; c++) {
-                        float v = tp[c];
-                        acc[c] += v * wk;
-                        if (k >= 1 && k <= 4) {
-                            if (v < mn[c]) mn[c] = v;
-                            if (v > mx[c]) mx[c] = v;
-                        }
-                    }
-                }
-                int off = dx * 4;
-                for (int c = 0; c < 4; c++) {
-                    float v = acc[c];
-                    if (v < mn[c]) v = mn[c];
-                    if (v > mx[c]) v = mx[c];
-                    drow[off + c] = clamp_u8(v);
-                }
-            }
-        }
-    }
+    mr_parallel_for_rows(src_h, 24, mr_up2x_horiz_rows, &ctx);
+    mr_parallel_for_rows(src_h, 24, mr_up2x_vert_rows, &ctx);
     free(tmp_h);
 
-    // Pass 3: Luminance-Only Edge-Guided Detail Reconstruction for crisp 2x HD finish
     if (detail_boost > 0.01f) {
         uint8_t* snap = (uint8_t*)malloc((size_t)dst_h * (size_t)dst_stride);
         if (snap) {
             memcpy(snap, dst_bits, (size_t)dst_h * (size_t)dst_stride);
-            float gain = clamp01(detail_boost) * 0.85f;
-            for (int y = 1; y < dst_h - 1; y++) {
-                const uint8_t* s_prev = snap + (size_t)(y - 1) * dst_stride;
-                const uint8_t* s_cur  = snap + (size_t)y * dst_stride;
-                const uint8_t* s_next = snap + (size_t)(y + 1) * dst_stride;
-                uint8_t* drow = dst_bits + (size_t)y * dst_stride;
-                for (int x = 1; x < dst_w - 1; x++) {
-                    int o = x * 4;
-                    float lc = 0.2126f * s_cur[o + 2] + 0.7152f * s_cur[o + 1] + 0.0722f * s_cur[o];
-                    float lavg = (
-                        0.2126f * (s_prev[o + 2] + s_next[o + 2] + s_cur[o - 2] + s_cur[o + 6]) +
-                        0.7152f * (s_prev[o + 1] + s_next[o + 1] + s_cur[o - 3] + s_cur[o + 5]) +
-                        0.0722f * (s_prev[o]     + s_next[o]     + s_cur[o - 4] + s_cur[o + 4])
-                    ) * 0.25f;
-                    float diff = lc - lavg;
-                    float gate = clamp01((fabsf(diff) - 1.5f) * 0.25f);
-                    float dl = tanhf((diff * gain * gate) / 14.0f) * 14.0f;
-                    drow[o]     = clamp_u8((float)s_cur[o]     + dl);
-                    drow[o + 1] = clamp_u8((float)s_cur[o + 1] + dl);
-                    drow[o + 2] = clamp_u8((float)s_cur[o + 2] + dl);
-                }
-            }
+            ctx.snap = snap;
+            mr_parallel_for_rows(dst_h, 32, mr_up2x_detail_rows, &ctx);
             free(snap);
         }
     }

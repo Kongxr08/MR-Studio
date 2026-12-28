@@ -255,7 +255,7 @@ class MRCanvasView(QtWidgets.QWidget):
         lyr = self.document.active_layer()
         if lyr is None or lyr.locked or not lyr.visible:
             return False
-        self.document.push_undo()
+        self.document.push_undo(lyr)
         p = QtGui.QPainter(lyr.image)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         p.setCompositionMode(QtGui.QPainter.CompositionMode_Clear)
@@ -736,7 +736,7 @@ class MRCanvasView(QtWidgets.QWidget):
                 self._drawing = True
                 self.update()
             else:
-                self.document.push_undo()
+                self.document.push_undo(lyr)
                 pre_img = lyr.image.copy() if self.has_selection() else None
                 dirty = smart_flood_fill(
                     self.document.composite_image,
@@ -764,7 +764,7 @@ class MRCanvasView(QtWidgets.QWidget):
             return
 
         # Brush stroke start
-        self.document.push_undo()
+        self.document.push_undo(lyr)
         self._drawing = True
         self._stroke_layer = lyr
         self._sel_pre_stroke_img = lyr.image.copy() if self.has_selection() else None
@@ -924,7 +924,7 @@ class MRCanvasView(QtWidgets.QWidget):
             p1 = QtCore.QPointF(dpos)
             self._stroke_layer = None
             if lyr is not None and math.hypot(p1.x() - p0.x(), p1.y() - p0.y()) >= 1.5:
-                self.document.push_undo()
+                self.document.push_undo(lyr)
                 pre_img = lyr.image.copy() if self.has_selection() else None
                 smudge = {"color": None} if self.current_tool == "blender" else None
                 dirty = QtCore.QRect()
@@ -981,7 +981,7 @@ class MRCanvasView(QtWidgets.QWidget):
             self._drawing = False
             lyr = self.document.active_layer()
             if lyr is not None and len(self._lasso_points) >= 3:
-                self.document.push_undo()
+                self.document.push_undo(lyr)
                 path = QtGui.QPainterPath()
                 path.moveTo(self._lasso_points[0])
                 for pt in self._lasso_points[1:]:
@@ -1167,7 +1167,7 @@ class MRCanvasView(QtWidgets.QWidget):
         if lyr is not None and self._tx_rect != self._tx_bounds:
             transformed = lyr.image.copy()
             lyr.image = self._tx_orig_img
-            self.document.push_undo()
+            self.document.push_undo(lyr)
             lyr.image = transformed
             self.document.recomposite_all()
             self.strokeFinished.emit()

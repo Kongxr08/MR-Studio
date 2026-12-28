@@ -67,6 +67,7 @@ class _NativeDSPBridge:
         self.lib = None
         base_dir = os.path.dirname(os.path.abspath(__file__))
         candidates = [
+            os.path.join(base_dir, "mr_retouch_dsp_v8.dll"),
             os.path.join(base_dir, "mr_retouch_dsp_v7.dll"),
             os.path.join(base_dir, "mr_retouch_dsp_v6.dll"),
             os.path.join(base_dir, "mr_retouch_dsp_v5.dll"),
@@ -205,6 +206,10 @@ class _NativeDSPBridge:
                         ctypes.c_float, ctypes.c_float, ctypes.c_float,
                     ]
                     lib.mr_demosaic_bayer16.restype = ctypes.c_int
+
+                if hasattr(lib, "mr_get_parallel_worker_count"):
+                    lib.mr_get_parallel_worker_count.argtypes = []
+                    lib.mr_get_parallel_worker_count.restype = ctypes.c_int
 
                 self.lib = lib
                 break
@@ -1408,6 +1413,11 @@ class MRRetouchSession(QtCore.QObject):
 
         self._undo_stack = deque(maxlen=30)
         self._redo_stack = deque(maxlen=30)
+        self.modified = False
+        self._mask_coalesce_timer = QtCore.QTimer(self)
+        self._mask_coalesce_timer.setSingleShot(True)
+        self._mask_coalesce_timer.setInterval(16)
+        self._mask_coalesce_timer.timeout.connect(lambda: self.develop(fast_preview=True))
 
     def has_image(self):
         return not self.base_image.isNull()
@@ -1425,6 +1435,7 @@ class MRRetouchSession(QtCore.QObject):
         self.params.reset()
         self._undo_stack.clear()
         self._redo_stack.clear()
+        self.modified = False
         self.histogram = {"r": [0] * 256, "g": [0] * 256, "b": [0] * 256, "lum": [0] * 256}
         self.histogramUpdated.emit(self.histogram)
         self.imageUpdated.emit()
@@ -1475,20 +1486,38 @@ class MRRetouchSession(QtCore.QObject):
             lyr.brush_mask_img = fresh
         self.develop(fast_preview=False)
 
-    def paint_brush_mask_segment(self, p0, p1, radius, erase=False, feather=0.65):
-        """Paints smooth soft-feathered strokes onto the non-destructive Grayscale8 local brush mask."""
+    def paint_brush_mask_segment(self, p0, p1, radius, erase=False, feather=0.65, coalesce_preview=False):
+        """60 FPS Dirty-ROI Hand-Painted Brush Mask Stamper.
+        Converts & updates ONLY the tight stroke segment bounding box instead of the full 4K photo,
+        and optionally coalesces live preview develops to 16ms (~60Hz) during rapid mouse movement."""
         if self.base_image.isNull():
             return
         self.ensure_brush_mask()
+        w_img, h_img = self.brush_mask_img.width(), self.brush_mask_img.height()
+        if w_img <= 0 or h_img <= 0:
+            return
+
         r = max(4.0, float(radius))
+        pad = int(math.ceil(r + 3.0))
+        rx0 = max(0, int(math.floor(min(p0.x(), p1.x()))) - pad)
+        ry0 = max(0, int(math.floor(min(p0.y(), p1.y()))) - pad)
+        rx1 = min(w_img, int(math.ceil(max(p0.x(), p1.x()))) + pad)
+        ry1 = min(h_img, int(math.ceil(max(p0.y(), p1.y()))) + pad)
+        rw = rx1 - rx0
+        rh = ry1 - ry0
+        if rw <= 0 or rh <= 0:
+            return
+
+        roi_rect = QtCore.QRect(rx0, ry0, rw, rh)
+        roi_argb = self.brush_mask_img.copy(roi_rect).convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
+
         dx = float(p1.x() - p0.x())
         dy = float(p1.y() - p0.y())
         dist = math.hypot(dx, dy)
         step = max(2.0, r * 0.25)
         steps = max(1, int(math.ceil(dist / step)))
 
-        argb_m = self.brush_mask_img.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
-        painter = QtGui.QPainter(argb_m)
+        painter = QtGui.QPainter(roi_argb)
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
         painter.setPen(QtCore.Qt.NoPen)
         inner_stop = max(0.05, min(0.92, 1.0 - float(feather) * 0.78))
@@ -1498,22 +1527,41 @@ class MRRetouchSession(QtCore.QObject):
 
         for i in range(steps + 1):
             t = i / float(steps)
-            cx = float(p0.x()) + dx * t
-            cy = float(p0.y()) + dy * t
+            cx = float(p0.x()) + dx * t - rx0
+            cy = float(p0.y()) + dy * t - ry0
             grad = QtGui.QRadialGradient(QtCore.QPointF(cx, cy), r)
             grad.setColorAt(0.0, c_core)
             grad.setColorAt(inner_stop, c_core)
             grad.setColorAt(1.0, c_edge)
             painter.setBrush(QtGui.QBrush(grad))
             painter.drawEllipse(QtCore.QPointF(cx, cy), r, r)
-
         painter.end()
-        self.brush_mask_img = argb_m.convertToFormat(QtGui.QImage.Format_Grayscale8)
+
+        roi_gray = roi_argb.convertToFormat(QtGui.QImage.Format_Grayscale8)
+        # Blit dirty Grayscale8 ROI rows directly into brush_mask_img (detaches COW cleanly via .bits())
+        dst_bpl = self.brush_mask_img.bytesPerLine()
+        src_bpl = roi_gray.bytesPerLine()
+        dst_base = int(self.brush_mask_img.bits())
+        src_base = int(roi_gray.bits())
+        for row_i in range(rh):
+            ctypes.memmove(
+                ctypes.c_void_p(dst_base + (ry0 + row_i) * dst_bpl + rx0),
+                ctypes.c_void_p(src_base + row_i * src_bpl),
+                rw,
+            )
+
         lyr = self.params.active_mask_layer()
         if lyr is not None:
             lyr.brush_mask_img = self.brush_mask_img
+        self.modified = True
 
-        self.develop(fast_preview=True)
+        if coalesce_preview:
+            if not self._mask_coalesce_timer.isActive():
+                self._mask_coalesce_timer.start()
+        else:
+            if self._mask_coalesce_timer.isActive():
+                self._mask_coalesce_timer.stop()
+            self.develop(fast_preview=True)
 
     def apply_object_removal(self, mask_qimg, iterations=16):
         """Native C multi-scale onion-peel + harmonic inpainting to seamlessly remove wires/objects."""

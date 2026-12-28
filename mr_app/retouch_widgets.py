@@ -1152,6 +1152,7 @@ class RetouchCanvasWidget(QtWidgets.QWidget):
                 radius=self.mask_brush_radius,
                 erase=(self.mask_paint_mode == "erase"),
                 feather=self.session.params.mask_feather / 100.0,
+                coalesce_preview=True,
             )
             self._last_img_pt = ipt
             self.update()
@@ -1196,6 +1197,8 @@ class RetouchCanvasWidget(QtWidgets.QWidget):
             self._crop_drag_mode = None
         if self._painting_mask:
             self._painting_mask = False
+            if self.session._mask_coalesce_timer.isActive():
+                self.session._mask_coalesce_timer.stop()
             self.session.develop(fast_preview=False)
             self.maskStrokeFinished.emit()
         if self._painting_inpaint:

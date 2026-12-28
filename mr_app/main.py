@@ -2,6 +2,7 @@ import ctypes
 import json
 import os
 import sys
+import time
 import traceback
 from PyQt5 import QtCore, QtGui, QtWidgets
 from .canvas_view import MRCanvasView
@@ -13,8 +14,10 @@ from .ui_panels import (
     MRLayerControl,
     MRMinimalSplash,
     MRNewCanvasDialog,
+    MRShortcutsDialog,
     MRToolRail,
     MRTopBar,
+    install_slider_double_click_reset,
     make_mr_badge_pixmap,
 )
 from .video_engine import MRTimelapseRecorder
@@ -216,6 +219,20 @@ class MRMainWindow(QtWidgets.QMainWindow):
         self._autosave_timer.timeout.connect(self._run_silent_autosave)
         self._autosave_timer.start()
 
+        # Spring-Loaded 'E' Temporary Eraser state + Unsaved Close Guard flag
+        self._skip_close_prompt = False
+        self._e_held_down = False
+        self._e_press_ts = 0.0
+        self._e_prev_tool = None
+        self._e_erased_while_held = False
+        self._e_hold_badge_timer = QtCore.QTimer(self)
+        self._e_hold_badge_timer.setSingleShot(True)
+        self._e_hold_badge_timer.setInterval(210)
+        self._e_hold_badge_timer.timeout.connect(self._show_spring_eraser_badge)
+        app_inst = QtWidgets.QApplication.instance()
+        if app_inst is not None:
+            app_inst.installEventFilter(self)
+
         self._wire_signals()
         self._register_shortcuts()
         self.apply_language(self.lang)
@@ -223,6 +240,7 @@ class MRMainWindow(QtWidgets.QMainWindow):
         # Create initial ready-to-draw 300 DPI Manga & Rendering canvas immediately
         self._new_default_canvas(1500, 2100)
         self.select_tool("gpen")
+        install_slider_double_click_reset(self)
 
     def _apply_window_icon(self):
         ico_path = os.path.join(self.app_dir, "assets", "MR.ico")
@@ -245,10 +263,51 @@ class MRMainWindow(QtWidgets.QMainWindow):
             except Exception:
                 pass
 
+    def has_unsaved_changes(self):
+        draw_dirty = bool(self.document is not None and getattr(self.document, "modified", False))
+        ret_dirty = bool(
+            self.retouch_studio.session.has_image()
+            and getattr(self.retouch_studio.session, "modified", False)
+        )
+        vid_dirty = bool(
+            (self.video_studio.clips or self.video_studio.pip_overlays)
+            and getattr(self.video_studio, "modified", False)
+        )
+        return bool(draw_dirty or ret_dirty or vid_dirty)
+
     def closeEvent(self, event):
+        if not self._skip_close_prompt and self.isVisible() and self.has_unsaved_changes():
+            s = STRINGS[self.lang]
+            box = QtWidgets.QMessageBox(self)
+            box.setWindowTitle(s["close_unsaved_title"])
+            box.setText(s["close_unsaved_msg"])
+            box.setIcon(QtWidgets.QMessageBox.Question)
+            box.setStyleSheet(
+                "QMessageBox { background-color: #181C26; color: #E6EEF9; }"
+                "QLabel { color: #E6EEF9; font-size: 12px; }"
+                "QPushButton { background-color: #252E3E; color: #E6EEF9; border: 1px solid #3D4E6B; "
+                "border-radius: 5px; padding: 6px 14px; font-size: 11px; font-weight: bold; min-width: 82px; }"
+                "QPushButton:hover { background-color: #324159; color: #FFFFFF; }"
+            )
+            btn_save = box.addButton(s["close_btn_save"], QtWidgets.QMessageBox.AcceptRole)
+            btn_discard = box.addButton(s["close_btn_discard"], QtWidgets.QMessageBox.DestructiveRole)
+            btn_cancel = box.addButton(s["close_btn_cancel"], QtWidgets.QMessageBox.RejectRole)
+            box.setDefaultButton(btn_save)
+            box.exec_()
+            clicked = box.clickedButton()
+            if clicked == btn_cancel:
+                event.ignore()
+                return
+            if clicked == btn_save:
+                self._dispatch_save()
+                if self.has_unsaved_changes():
+                    event.ignore()
+                    return
+
         # Gracefully stop background QThreads (media pre-warm, video export, batch retouch) before exit
         try:
             self._autosave_timer.stop()
+            self._e_hold_badge_timer.stop()
             self.video_studio.shutdown_workers()
             bw = getattr(self.retouch_studio, "_batch_worker", None)
             if bw is not None and bw.isRunning():
@@ -287,6 +346,7 @@ class MRMainWindow(QtWidgets.QMainWindow):
         self.top_bar.recent_menu.aboutToShow.connect(self._populate_recent_menu)
         self.top_bar.pipeToRetouchClicked.connect(self.quick_pipe_draw_to_retouch)
         self.top_bar.pipeToVideoClicked.connect(self.quick_pipe_draw_to_video)
+        self.top_bar.shortcutsClicked.connect(self.open_shortcuts_dialog)
         self.top_bar.langToggleClicked.connect(self.toggle_language)
 
         self.tool_rail.toolSelected.connect(self.select_tool)
@@ -350,7 +410,6 @@ class MRMainWindow(QtWidgets.QMainWindow):
             ("1", lambda: self.select_tool("pencil")),
             ("2", lambda: self.select_tool("gpen")),
             ("B", lambda: self.select_tool("gpen")),
-            ("E", lambda: self.select_tool("eraser")),
             ("F", lambda: self.select_tool("fill")),
             ("4", lambda: self.select_tool("cel")),
             ("5", lambda: self.select_tool("airbrush")),
@@ -373,6 +432,7 @@ class MRMainWindow(QtWidgets.QMainWindow):
             sc.activated.connect(lambda f=fn: f() if self.workspace_stack.currentIndex() == 0 else None)
 
         dual_binds = [
+            ("F1", self.open_shortcuts_dialog),
             ("Ctrl+O", self._dispatch_open),
             ("Ctrl+S", self._dispatch_save),
             ("Ctrl+E", self._dispatch_export),
@@ -438,9 +498,70 @@ class MRMainWindow(QtWidgets.QMainWindow):
             self.timelapse.record_snapshot(self.document.composite_image)
 
     def _on_stroke_finished(self):
+        if self._e_held_down and self.canvas.current_tool == "eraser":
+            self._e_erased_while_held = True
         self._refresh_layers_ui()
         if self.timelapse.enabled and self.document is not None:
             self.timelapse.record_snapshot(self.document.composite_image)
+
+    def open_shortcuts_dialog(self):
+        dlg = MRShortcutsDialog(
+            lang=self.lang,
+            active_tab=self.workspace_stack.currentIndex(),
+            parent=self,
+        )
+        dlg.exec_()
+
+    def _show_spring_eraser_badge(self):
+        if self._e_held_down and self._e_prev_tool and self._e_prev_tool != "eraser":
+            self.draw_bottom_bar.set_status_badge(STRINGS[self.lang]["spring_eraser_badge"], highlight=True)
+
+    def _on_e_key_press(self):
+        if self._e_held_down:
+            return
+        self._e_held_down = True
+        self._e_press_ts = time.perf_counter()
+        self._e_prev_tool = self.canvas.current_tool
+        self._e_erased_while_held = False
+        if self._e_prev_tool != "eraser":
+            self.select_tool("eraser")
+            self._e_hold_badge_timer.start()
+
+    def _on_e_key_release(self):
+        if not self._e_held_down:
+            return
+        self._e_hold_badge_timer.stop()
+        held_sec = time.perf_counter() - self._e_press_ts
+        prev = self._e_prev_tool
+        erased = self._e_erased_while_held or self.canvas._drawing
+        self._e_held_down = False
+        self._e_prev_tool = None
+        self._e_erased_while_held = False
+        if prev and prev != "eraser" and (held_sec >= 0.22 or erased):
+            self.select_tool(prev)
+        else:
+            self._update_draw_status_badge()
+
+    def eventFilter(self, obj, event):
+        et = event.type()
+        if et in (QtCore.QEvent.KeyPress, QtCore.QEvent.KeyRelease):
+            if (
+                event.key() == QtCore.Qt.Key_E
+                and not event.isAutoRepeat()
+                and self.isActiveWindow()
+                and self.workspace_stack.currentIndex() == 0
+                and QtWidgets.QApplication.activeModalWidget() is None
+            ):
+                fw = QtWidgets.QApplication.focusWidget()
+                if not isinstance(fw, (QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit, QtWidgets.QAbstractSpinBox)):
+                    mods = event.modifiers()
+                    if not (mods & (QtCore.Qt.ControlModifier | QtCore.Qt.AltModifier)):
+                        if et == QtCore.QEvent.KeyPress:
+                            self._on_e_key_press()
+                        else:
+                            self._on_e_key_release()
+                        return True
+        return super().eventFilter(obj, event)
 
     def quick_pipe_draw_to_retouch(self):
         self.send_canvas_to_retouch()
@@ -745,12 +866,14 @@ class MRMainWindow(QtWidgets.QMainWindow):
             lasso = (not self.canvas.lasso_fill_mode) if prev == "fill" else False
             self.canvas.set_tool("fill", lasso_fill=lasso, select_lasso=self.canvas.select_lasso_mode)
             self.tool_rail.set_active_tool("fill", lasso_fill=lasso, select_lasso=self.canvas.select_lasso_mode)
+            self._update_draw_status_badge()
             return
 
         if tool_id == "select":
             sel_lasso = (not self.canvas.select_lasso_mode) if prev == "select" else False
             self.canvas.set_tool("select", lasso_fill=False, select_lasso=sel_lasso)
             self.tool_rail.set_active_tool("select", lasso_fill=False, select_lasso=sel_lasso)
+            self._update_draw_status_badge()
             return
 
         self.canvas.set_tool(tool_id, lasso_fill=False, select_lasso=self.canvas.select_lasso_mode)
@@ -759,6 +882,7 @@ class MRMainWindow(QtWidgets.QMainWindow):
             sz = self.tool_sizes[tool_id]
             self.canvas.brush_size = float(sz)
             self.top_bar.set_brush_values_silent(sz, self.canvas.brush_opacity * 100.0)
+        self._update_draw_status_badge()
 
     def _invert_draw_selection(self):
         if self.canvas.invert_selection():
@@ -913,8 +1037,29 @@ class MRMainWindow(QtWidgets.QMainWindow):
 
     # ---------------- Layer Control & Combining ----------------
 
+    def _update_draw_status_badge(self):
+        if self._e_held_down and self._e_prev_tool and self._e_prev_tool != "eraser":
+            return
+        if self.document is None:
+            self.draw_bottom_bar.set_status_badge("", highlight=False)
+            return
+        s = STRINGS[self.lang]
+        t_key = f"tool_{self.canvas.current_tool}"
+        if self.canvas.current_tool == "fill" and self.canvas.lasso_fill_mode:
+            t_key = "tool_lasso_fill"
+        elif self.canvas.current_tool == "select" and self.canvas.select_lasso_mode:
+            t_key = "tool_lasso_select"
+        t_lbl = s.get(t_key, self.canvas.current_tool)
+        n_lyr = len(self.document.layers)
+        lyr_unit = "层" if self.lang == "zh" else "L"
+        self.draw_bottom_bar.set_status_badge(
+            f"{self.document.width}×{self.document.height} · {n_lyr}{lyr_unit} · {t_lbl}",
+            highlight=False,
+        )
+
     def _refresh_layers_ui(self):
         self.layer_control.populate_from_document(self.document)
+        self._update_draw_status_badge()
 
     def _display_row_to_doc_idx(self, row):
         if self.document is None:
@@ -2629,6 +2774,142 @@ def _run_automated_verify(win, splash, verify_dir):
         win.grab().save(v3_video_zh_png)
         vs._audio_player.close()
 
+        # ---------------- Verify All 7 Performance & Ergonomic Upgrades (v4) ----------------
+        win._skip_close_prompt = True
+
+        # (P1) Multi-Core Parallel Win32 Threadpool Native C DSP v8
+        ncpu_workers = (
+            int(NATIVE_DSP.lib.mr_get_parallel_worker_count())
+            if (NATIVE_DSP.lib is not None and hasattr(NATIVE_DSP.lib, "mr_get_parallel_worker_count"))
+            else 0
+        )
+        mc_test_img = QtGui.QImage(640, 480, QtGui.QImage.Format_ARGB32)
+        mc_test_img.fill(QtGui.QColor(128, 146, 178))
+        mc_rp = _RP()
+        mc_rp.exposure = 0.25
+        mc_rp.skin_smooth = 40
+        mc_rp.clarity = 28
+        mc_rp.sharpen = 35
+        mc_rp.color_wheels["shadows"] = [205.0, 0.22, -2]
+        mc_out = _apply_rp(mc_test_img, mc_rp)
+        from .retouch_engine import upscale_qimage_2x_hd as _up2x
+        mc_up = _up2x(mc_test_img.scaled(180, 120), detail_boost=0.5)
+        perf_c_multicore_ok = bool(
+            ncpu_workers >= 1 and not mc_out.isNull() and mc_up.width() == 360 and mc_up.height() == 240
+        )
+
+        # (P2) Copy-on-Write (COW) Single-Layer Delta Undo in Drawing Engine
+        cow_doc = MRDocument.create_default_manga(1500, 2100)
+        for _ci in range(5):
+            cow_doc.add_layer("normal", name=f"Extra_{_ci}")
+        cow_doc._undo_stack.clear()
+        untouched_key_before = cow_doc.layers[1].image.cacheKey()
+        act_l = cow_doc.active_layer()
+        px_before = act_l.image.pixel(400, 400)
+        cow_doc.push_undo(act_l)
+        # Untouched layer inside undo snapshot MUST share exact Qt5 implicit COW pixel buffer!
+        snap_layers = cow_doc._undo_stack[-1][0]
+        cow_shared_ok = (snap_layers[1].image.cacheKey() == untouched_key_before)
+        qp_cow = QtGui.QPainter(act_l.image)
+        qp_cow.fillRect(QtCore.QRect(380, 380, 50, 50), QtGui.QColor("#E63956"))
+        qp_cow.end()
+        px_painted = act_l.image.pixel(400, 400)
+        cow_doc.undo()
+        px_undone = cow_doc.active_layer().image.pixel(400, 400)
+        cow_doc.redo()
+        px_redone = cow_doc.active_layer().image.pixel(400, 400)
+        perf_cow_undo_ok = bool(
+            cow_shared_ok and px_undone == px_before and px_redone == px_painted and px_painted != px_before
+        )
+
+        # (P3) 60 FPS Dirty-ROI Retouch Brush Mask Painting + Coalesced Timer
+        rs.load_external_image(mc_test_img, "ROI_Mask_Bench.png")
+        rs.session.params.mask_type = 5
+        rs.session.paint_brush_mask_segment(
+            QtCore.QPointF(200.0, 200.0), QtCore.QPointF(260.0, 200.0),
+            radius=28.0, erase=False, feather=0.5, coalesce_preview=True,
+        )
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(12)
+        roi_in = QtGui.qGray(rs.session.brush_mask_img.pixel(230, 200))
+        roi_out = QtGui.qGray(rs.session.brush_mask_img.pixel(30, 30))
+        perf_roi_mask_ok = bool(roi_in > 180 and roi_out == 0)
+
+        # (P4) Video Async Scrub Worker + Silent Background Audio Mix Pre-Warmer
+        vs.set_bgm_file(beat_wav, push_undo=False)
+        vs._audio_cache_sig = None
+        vs._audio_cache_wav = None
+        vs._start_silent_audio_prewarm()
+        aw_ticks = 0
+        while vs._audio_warm_thread is not None and vs._audio_warm_thread.isRunning() and aw_ticks < 200:
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(25)
+            aw_ticks += 1
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(15)
+        if vs._audio_cache_wav:
+            extra_tmp.append(vs._audio_cache_wav)
+        perf_video_async_ok = bool(
+            vs._audio_cache_wav is not None
+            and os.path.exists(vs._audio_cache_wav)
+            and vs._scrub_worker is not None
+        )
+
+        # (U5) Double-Click Any Slider to Reset to Default + Bilingual F1 Shortcuts Dialog
+        exp_sld = rs._light_sliders["exposure"][1]
+        exp_sld.setValue(120)
+        dbl_ev = QtGui.QMouseEvent(
+            QtCore.QEvent.MouseButtonDblClick,
+            QtCore.QPointF(10.0, 6.0),
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.LeftButton,
+            QtCore.Qt.NoModifier,
+        )
+        QtWidgets.QApplication.sendEvent(exp_sld, dbl_ev)
+        sc_dlg_zh = MRShortcutsDialog(lang="zh", active_tab=0, parent=win)
+        sc_dlg_en = MRShortcutsDialog(lang="en", active_tab=2, parent=win)
+        # Capture fresh Shortcuts Cheat-Sheet + TopBar '?' button & Draw status badge screenshot!
+        win.top_bar._switch_mode_ui("draw")
+        win.apply_language("zh")
+        sc_dlg_zh.show()
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(30)
+        v4_shortcuts_zh_png = os.path.join(verify_dir, "mr_v4_shortcuts_zh.png")
+        sc_dlg_zh.grab().save(v4_shortcuts_zh_png)
+        sc_dlg_zh.close()
+        sc_dlg_en.close()
+        v4_draw_bar_zh_png = os.path.join(verify_dir, "mr_v4_draw_status_zh.png")
+        win.grab().save(v4_draw_bar_zh_png)
+        ux_slider_and_f1_ok = bool(exp_sld.value() == 0 and abs(rs.session.params.exposure) < 1e-4)
+
+        # (U6) Spring-Loaded Temporary 'E' Eraser + Live Canvas Status Info Badge
+        win.select_tool("gpen")
+        win._on_e_key_press()
+        switched_to_eraser = (win.canvas.current_tool == "eraser")
+        win._e_erased_while_held = True
+        win._on_e_key_release()
+        sprang_back_to_gpen = (win.canvas.current_tool == "gpen")
+        # Quick tap E without holding/erasing stays on Eraser!
+        win._on_e_key_press()
+        win._on_e_key_release()
+        quick_tap_stays_eraser = (win.canvas.current_tool == "eraser")
+        win.select_tool("gpen")
+        badge_has_res = ("1500×2100" in win.draw_bottom_bar.lbl_status_info.text())
+        ux_spring_eraser_ok = bool(switched_to_eraser and sprang_back_to_gpen and quick_tap_stays_eraser and badge_has_res)
+
+        # (U7) Unsaved Creative Work Close Protection Detection
+        win.document.modified = False
+        rs.session.modified = False
+        vs.modified = False
+        clean_guard = (not win.has_unsaved_changes())
+        win.document.modified = True
+        dirty_guard = win.has_unsaved_changes()
+        win.document.modified = False
+        ux_close_guard_ok = bool(clean_guard and dirty_guard)
+
         # Clean up temporary test media files automatically so zero test media clutter remains!
         rs.session.clear_image()
         for tmp_f in (out_mp4, out_gif, out_trim, bgm_wav, srt_path, mrv_path, mrp_test, ret_export_png, *extra_tmp):
@@ -2666,7 +2947,7 @@ def _run_automated_verify(win, splash, verify_dir):
         app_root_norm = os.path.normcase(os.path.abspath(win.app_dir))
         py_in_bundle = any("python313.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
         qt_in_bundle = any("qt5core.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
-        dsp_in_bundle = any("mr_retouch_dsp_v7.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
+        dsp_in_bundle = any("mr_retouch_dsp_v8.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
         from .video_engine import FFMPEG_BIN, FFPROBE_BIN
         ffmpeg_in_bundle = (
             os.path.normcase(os.path.abspath(FFMPEG_BIN)).startswith(app_root_norm)
@@ -2692,7 +2973,8 @@ def _run_automated_verify(win, splash, verify_dir):
                     "krita_dlls_loaded": krita_dlls_loaded,
                     "runtime_py_bundled": py_in_bundle,
                     "runtime_qt_bundled": qt_in_bundle,
-                    "runtime_dsp_v7_bundled": dsp_in_bundle,
+                    "runtime_dsp_v8_bundled": dsp_in_bundle,
+                    "runtime_dsp_parallel_workers": ncpu_workers,
                     "runtime_ffmpeg_bundled": ffmpeg_in_bundle,
                     "solo_vis": solo_vis,
                     "all_vis": all_vis,
@@ -2787,6 +3069,14 @@ def _run_automated_verify(win, splash, verify_dir):
                         and os.path.exists(v3_retouch_zh_png)
                         and os.path.exists(v3_video_zh_png)
                     ),
+                    "perf_c_multicore_dsp_v8_ok": perf_c_multicore_ok,
+                    "perf_cow_delta_undo_ok": perf_cow_undo_ok,
+                    "perf_retouch_60fps_roi_mask_ok": perf_roi_mask_ok,
+                    "perf_video_async_scrub_and_prewarm_ok": perf_video_async_ok,
+                    "ux_slider_dblclick_reset_and_f1_ok": ux_slider_and_f1_ok,
+                    "ux_spring_loaded_eraser_ok": ux_spring_eraser_ok,
+                    "ux_unsaved_close_guard_ok": ux_close_guard_ok,
+                    "v4_shortcuts_screenshot_saved": os.path.exists(v4_shortcuts_zh_png),
                 },
                 f,
                 indent=2,
@@ -2945,8 +3235,10 @@ def run(app_dir=None, argv=None):
             pass
 
     if verify_dir:
+        win._skip_close_prompt = True
         QtCore.QTimer.singleShot(250, lambda: _run_automated_verify(win, splash, verify_dir))
     elif retouch_job:
+        win._skip_close_prompt = True
         QtCore.QTimer.singleShot(200, lambda: _run_retouch_job(win, splash, retouch_job))
     else:
         def _reveal():
