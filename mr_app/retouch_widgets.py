@@ -451,6 +451,7 @@ class RetouchCanvasWidget(QtWidgets.QWidget):
     maskColorSampled = QtCore.pyqtSignal(int, int, int)  # (r, g, b) from base_image
     zoomChanged = QtCore.pyqtSignal(float)
     maskStrokeFinished = QtCore.pyqtSignal()
+    inpaintApplied = QtCore.pyqtSignal()
 
     def __init__(self, session, parent=None):
         super().__init__(parent)
@@ -503,6 +504,9 @@ class RetouchCanvasWidget(QtWidgets.QWidget):
         self._pan_last = QtCore.QPoint()
         self._space_held = False
         self._painting = False
+        self._painting_inpaint = False
+        self._inpaint_mask_img = QtGui.QImage()
+        self._inpaint_preview_img = QtGui.QImage()
         self._last_stroke_had_drag = False
         self._last_stroke_was_brush = False
         self._last_img_pt = QtCore.QPointF()
@@ -754,6 +758,10 @@ class RetouchCanvasWidget(QtWidgets.QWidget):
         p.setBrush(QtCore.Qt.NoBrush)
         p.drawRect(dest)
 
+        # Live Magic Object Removal (Inpaint) Magenta Stroke Preview Overlay
+        if self._painting_inpaint and not self._inpaint_preview_img.isNull():
+            p.drawImage(dest, self._inpaint_preview_img)
+
         # Interactive Local Linear / Radial Mask Handles (shown when Cut/Mask tab is active & mask_type > 0)
         mtype = self.session.params.mask_type
         if self.show_mask_overlay and mtype in (1, 2):
@@ -843,7 +851,10 @@ class RetouchCanvasWidget(QtWidgets.QWidget):
             p.setBrush(QtCore.Qt.NoBrush)
             p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 160), 2.2))
             p.drawEllipse(self._hover_pos, scr_r, scr_r)
-            ring_col = "#5CE1FF" if self.current_tool.startswith("liq_") else ("#FFD84D" if self.current_tool == "heal" else "#FFFFFF")
+            ring_col = (
+                "#FF54B8" if self.current_tool == "inpaint"
+                else ("#5CE1FF" if self.current_tool.startswith("liq_") else ("#FFD84D" if self.current_tool == "heal" else "#FFFFFF"))
+            )
             p.setPen(QtGui.QPen(QtGui.QColor(ring_col), 1.3))
             p.drawEllipse(self._hover_pos, scr_r, scr_r)
 
@@ -1023,6 +1034,21 @@ class RetouchCanvasWidget(QtWidgets.QWidget):
             self.update()
             return
 
+        # 4.5 Magic Object Removal (Inpaint) Stroke Start
+        if self.current_tool == "inpaint":
+            img = self.session.base_image
+            if not img.isNull():
+                self._painting_inpaint = True
+                self._last_stroke_was_brush = False
+                self._last_img_pt = ipt
+                self._inpaint_mask_img = QtGui.QImage(img.width(), img.height(), QtGui.QImage.Format_ARGB32_Premultiplied)
+                self._inpaint_mask_img.fill(QtGui.QColor(0, 0, 0, 255))
+                self._inpaint_preview_img = QtGui.QImage(img.width(), img.height(), QtGui.QImage.Format_ARGB32_Premultiplied)
+                self._inpaint_preview_img.fill(QtCore.Qt.transparent)
+                self._stamp_inpaint_segment(ipt, ipt)
+                self.update()
+            return
+
         # 5. Local Retouching Brush Stroke Start
         if self.current_tool not in ("view", "crop"):
             if self.current_tool == "clone":
@@ -1131,6 +1157,12 @@ class RetouchCanvasWidget(QtWidgets.QWidget):
             self.update()
             return
 
+        if self._painting_inpaint and (event.buttons() & QtCore.Qt.LeftButton):
+            self._stamp_inpaint_segment(self._last_img_pt, ipt)
+            self._last_img_pt = ipt
+            self.update()
+            return
+
         if self._painting and (event.buttons() & QtCore.Qt.LeftButton):
             if math.hypot(ipt.x() - self._last_img_pt.x(), ipt.y() - self._last_img_pt.y()) > 1.5:
                 self._last_stroke_had_drag = True
@@ -1166,7 +1198,32 @@ class RetouchCanvasWidget(QtWidgets.QWidget):
             self._painting_mask = False
             self.session.develop(fast_preview=False)
             self.maskStrokeFinished.emit()
+        if self._painting_inpaint:
+            self._painting_inpaint = False
+            msk = self._inpaint_mask_img
+            self._inpaint_mask_img = QtGui.QImage()
+            self._inpaint_preview_img = QtGui.QImage()
+            if not msk.isNull() and self.session.apply_object_removal(msk):
+                self.inpaintApplied.emit()
         if self._painting:
             self._painting = False
             self.session.finish_brush_stroke(self.current_tool)
         self.update()
+
+    def _stamp_inpaint_segment(self, p0, p1):
+        if self._inpaint_mask_img.isNull() or self._inpaint_preview_img.isNull():
+            return
+        r = max(6.0, float(self.brush_radius))
+        pen_w = r * 2.0
+        pm = QtGui.QPainter(self._inpaint_mask_img)
+        pm.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        pm.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255), pen_w, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+        pm.drawLine(p0, p1)
+        pm.end()
+
+        pp = QtGui.QPainter(self._inpaint_preview_img)
+        pp.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        pp.setCompositionMode(QtGui.QPainter.CompositionMode_Source)
+        pp.setPen(QtGui.QPen(QtGui.QColor(255, 72, 164, 145), pen_w, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+        pp.drawLine(p0, p1)
+        pp.end()

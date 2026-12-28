@@ -136,6 +136,12 @@ def make_tool_icon(tool_id, active=False):
         p.drawLine(QtCore.QPointF(9.5, 6.5), QtCore.QPointF(15.5, 12.5))
         p.setBrush(accent)
         p.drawEllipse(QtCore.QPointF(15.5, 6.5), 2.8, 2.8)
+    elif tool_id == "select":
+        p.setPen(QtGui.QPen(fg, 1.6, QtCore.Qt.DashLine))
+        p.drawRect(QtCore.QRectF(4.0, 4.0, 14.0, 14.0))
+        p.setPen(QtGui.QPen(accent, 1.8, QtCore.Qt.SolidLine))
+        p.drawLine(QtCore.QPointF(15.0, 13.0), QtCore.QPointF(15.0, 18.5))
+        p.drawLine(QtCore.QPointF(12.2, 15.8), QtCore.QPointF(17.8, 15.8))
     elif tool_id == "transform":
         p.setPen(QtGui.QPen(fg, 1.5, QtCore.Qt.DashLine))
         p.drawRect(QtCore.QRectF(5.0, 5.0, 12.0, 12.0))
@@ -560,6 +566,7 @@ class MRToolRail(QtWidgets.QFrame):
         ("render", "airbrush", "tool_airbrush", "tool_airbrush_tip"),
         ("render", "blender", "tool_blender", "tool_blender_tip"),
         ("render", "picker", "tool_picker", "tool_picker_tip"),
+        ("render", "select", "tool_select", "tool_select_tip"),
         ("render", "transform", "tool_transform", "tool_transform_tip"),
         ("manga", "tone", "tool_tone", "tool_tone_tip"),
         ("manga", "bubble", "tool_bubble", "tool_bubble_tip"),
@@ -571,8 +578,8 @@ class MRToolRail(QtWidgets.QFrame):
         self.setStyleSheet("QFrame { background-color: #191C23; border-right: 1px solid #0F1116; }")
 
         lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(6, 8, 6, 8)
-        lay.setSpacing(4)
+        lay.setContentsMargins(6, 6, 6, 6)
+        lay.setSpacing(3)
 
         self.lbl_sec_ink = self._make_sec_label("INKING")
         lay.addWidget(self.lbl_sec_ink)
@@ -580,26 +587,27 @@ class MRToolRail(QtWidgets.QFrame):
         self.buttons = {}
         self._active_tool = "gpen"
         self._lasso_fill_mode = False
+        self._select_lasso_mode = False
         self._lang = "en"
 
         added_render_hdr = False
         added_manga_hdr = False
         for sec, tid, _, _ in self.TOOL_SPECS:
             if sec == "render" and not added_render_hdr:
-                lay.addSpacing(4)
+                lay.addSpacing(3)
                 self.lbl_sec_render = self._make_sec_label("RENDER")
                 lay.addWidget(self.lbl_sec_render)
                 added_render_hdr = True
             elif sec == "manga" and not added_manga_hdr:
-                lay.addSpacing(4)
+                lay.addSpacing(3)
                 self.lbl_sec_manga = self._make_sec_label("MANGA")
                 lay.addWidget(self.lbl_sec_manga)
                 added_manga_hdr = True
 
             btn = QtWidgets.QToolButton(self)
             btn.setToolButtonStyle(QtCore.Qt.ToolButtonTextUnderIcon)
-            btn.setIconSize(QtCore.QSize(20, 20))
-            btn.setFixedSize(75, 42)
+            btn.setIconSize(QtCore.QSize(18, 18))
+            btn.setFixedSize(75, 38)
             btn.setCursor(QtCore.Qt.PointingHandCursor)
             btn.clicked.connect(lambda _=False, t=tid: self.toolSelected.emit(t))
             self.buttons[tid] = btn
@@ -609,8 +617,8 @@ class MRToolRail(QtWidgets.QFrame):
         self.btn_manga_fx = QtWidgets.QToolButton(self)
         self.btn_manga_fx.setToolButtonStyle(QtCore.Qt.ToolButtonTextUnderIcon)
         self.btn_manga_fx.setIcon(make_tool_icon("manga_fx", active=False))
-        self.btn_manga_fx.setIconSize(QtCore.QSize(20, 20))
-        self.btn_manga_fx.setFixedSize(75, 42)
+        self.btn_manga_fx.setIconSize(QtCore.QSize(18, 18))
+        self.btn_manga_fx.setFixedSize(75, 38)
         self.btn_manga_fx.setCursor(QtCore.Qt.PointingHandCursor)
         self.btn_manga_fx.setStyleSheet(
             "QToolButton { background-color: #222536; color: #C5D2EC; "
@@ -681,9 +689,10 @@ class MRToolRail(QtWidgets.QFrame):
             f"background-color: {bg_qcolor.name()}; border: 1px solid #4A5262; border-radius: 3px;"
         )
 
-    def set_active_tool(self, tool_id, lasso_fill=False):
+    def set_active_tool(self, tool_id, lasso_fill=False, select_lasso=False):
         self._active_tool = tool_id
         self._lasso_fill_mode = lasso_fill
+        self._select_lasso_mode = select_lasso
         for tid, btn in self.buttons.items():
             is_act = tid == tool_id
             btn.setIcon(make_tool_icon(tid, active=is_act))
@@ -691,12 +700,12 @@ class MRToolRail(QtWidgets.QFrame):
                 btn.setStyleSheet(
                     "QToolButton { background-color: #213D61; color: #F5F8FF; "
                     "border: 1px solid #4BA3F7; border-left: 3px solid #67BAFF; "
-                    "border-radius: 6px; font-size: 10px; font-weight: bold; padding-top: 3px; }"
+                    "border-radius: 6px; font-size: 10px; font-weight: bold; padding-top: 2px; }"
                 )
             else:
                 btn.setStyleSheet(
                     "QToolButton { background-color: #20242D; color: #A6B0C2; "
-                    "border: 1px solid #282D38; border-radius: 6px; font-size: 10px; padding-top: 3px; }"
+                    "border: 1px solid #282D38; border-radius: 6px; font-size: 10px; padding-top: 2px; }"
                     "QToolButton:hover { background-color: #292F3B; color: #E2E8F4; border-color: #3C4658; }"
                 )
         self._update_fill_label()
@@ -706,6 +715,9 @@ class MRToolRail(QtWidgets.QFrame):
         if "fill" in self.buttons:
             key = "tool_lasso_fill" if self._lasso_fill_mode else "tool_fill"
             self.buttons["fill"].setText(s[key])
+        if "select" in self.buttons:
+            skey = "tool_lasso_select" if self._select_lasso_mode else "tool_select"
+            self.buttons["select"].setText(s[skey])
 
     def retranslate(self, lang):
         self._lang = lang
@@ -1224,3 +1236,193 @@ class MRMinimalSplash(QtWidgets.QWidget):
 
         self._anim.finished.connect(_finish)
         self._anim.start()
+
+
+class MRDrawBottomBar(QtWidgets.QFrame):
+    """Sleek canvas bottom control bar for Free Rotation, Symmetry Rulers, Selection Actions & Zoom."""
+
+    rotationChanged = QtCore.pyqtSignal(float)
+    stepRotationRequested = QtCore.pyqtSignal(float)
+    resetRotationRequested = QtCore.pyqtSignal()
+    symmetryModeChanged = QtCore.pyqtSignal(str)
+    invertSelectionClicked = QtCore.pyqtSignal()
+    deleteSelectionClicked = QtCore.pyqtSignal()
+    clearSelectionClicked = QtCore.pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFixedHeight(34)
+        self.setStyleSheet(
+            "QFrame#MRDrawBottomBar { background-color: #191C23; border-top: 1px solid #0F1116; }"
+        )
+        self.setObjectName("MRDrawBottomBar")
+        self._lang = "zh"
+        self._sym_mode = "none"
+
+        lay = QtWidgets.QHBoxLayout(self)
+        lay.setContentsMargins(10, 0, 10, 0)
+        lay.setSpacing(6)
+
+        btn_css = (
+            "QPushButton { background-color: #232732; color: #CFD8E8; border: 1px solid #323949; "
+            "border-radius: 4px; padding: 3px 7px; font-size: 10px; }"
+            "QPushButton:hover { background-color: #2E3647; color: #FFFFFF; border-color: #4D6287; }"
+            "QPushButton:disabled { background-color: #1C1F27; color: #545D6E; border-color: #252933; }"
+        )
+        seg_css = (
+            "QPushButton { background-color: #232732; color: #A6B2C7; border: 1px solid #303747; "
+            "border-radius: 4px; padding: 3px 8px; font-size: 10px; }"
+            "QPushButton:hover { background-color: #2C3344; color: #EAF1FF; }"
+            "QPushButton:checked { background-color: #1A4E6E; color: #FFFFFF; "
+            "border-color: #4BC5F5; font-weight: bold; }"
+        )
+
+        # --- Canvas Free Rotation Controls ---
+        self.lbl_rot = QtWidgets.QLabel("旋转")
+        self.lbl_rot.setStyleSheet("color: #8E99AD; font-size: 10px; font-weight: bold; border: none;")
+        lay.addWidget(self.lbl_rot)
+
+        self.btn_rot_ccw = QtWidgets.QPushButton("↺-15°")
+        self.btn_rot_ccw.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_rot_ccw.setStyleSheet(btn_css)
+        self.btn_rot_ccw.clicked.connect(lambda: self.stepRotationRequested.emit(-15.0))
+        lay.addWidget(self.btn_rot_ccw)
+
+        self.slider_rot = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.slider_rot.setRange(-180, 180)
+        self.slider_rot.setValue(0)
+        self.slider_rot.setFixedWidth(96)
+        self.slider_rot.valueChanged.connect(self._on_rot_slider)
+        lay.addWidget(self.slider_rot)
+
+        self.lbl_rot_val = QtWidgets.QLabel("0°")
+        self.lbl_rot_val.setFixedWidth(34)
+        self.lbl_rot_val.setAlignment(QtCore.Qt.AlignCenter)
+        self.lbl_rot_val.setStyleSheet("color: #79C7FF; font-size: 10px; font-weight: bold; border: none;")
+        lay.addWidget(self.lbl_rot_val)
+
+        self.btn_rot_cw = QtWidgets.QPushButton("↻+15°")
+        self.btn_rot_cw.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_rot_cw.setStyleSheet(btn_css)
+        self.btn_rot_cw.clicked.connect(lambda: self.stepRotationRequested.emit(15.0))
+        lay.addWidget(self.btn_rot_cw)
+
+        self.btn_rot_reset = QtWidgets.QPushButton("0° 回正")
+        self.btn_rot_reset.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_rot_reset.setStyleSheet(btn_css)
+        self.btn_rot_reset.clicked.connect(self.resetRotationRequested.emit)
+        lay.addWidget(self.btn_rot_reset)
+
+        lay.addWidget(self._vsep())
+
+        # --- Symmetry Rulers (Off | Vertical Mirror | 6-Way Radial) ---
+        self.lbl_sym = QtWidgets.QLabel("对称尺")
+        self.lbl_sym.setStyleSheet("color: #8E99AD; font-size: 10px; font-weight: bold; border: none;")
+        lay.addWidget(self.lbl_sym)
+
+        self._sym_group = QtWidgets.QButtonGroup(self)
+        self._sym_group.setExclusive(True)
+        self.btn_sym_off = QtWidgets.QPushButton("关")
+        self.btn_sym_vert = QtWidgets.QPushButton("┆ 垂直")
+        self.btn_sym_rad6 = QtWidgets.QPushButton("✦ 6瓣")
+        for btn, mode in ((self.btn_sym_off, "none"), (self.btn_sym_vert, "vertical"), (self.btn_sym_rad6, "radial6")):
+            btn.setCheckable(True)
+            btn.setCursor(QtCore.Qt.PointingHandCursor)
+            btn.setStyleSheet(seg_css)
+            self._sym_group.addButton(btn)
+            btn.clicked.connect(lambda _=False, m=mode: self._emit_sym(m))
+            lay.addWidget(btn)
+        self.btn_sym_off.setChecked(True)
+
+        lay.addWidget(self._vsep())
+
+        # --- Active Selection Actions (Invert / Clear Pixels / Deselect) ---
+        self.btn_sel_inv = QtWidgets.QPushButton("反选")
+        self.btn_sel_del = QtWidgets.QPushButton("清空选区")
+        self.btn_sel_clear = QtWidgets.QPushButton("取消选区")
+        for b in (self.btn_sel_inv, self.btn_sel_del, self.btn_sel_clear):
+            b.setCursor(QtCore.Qt.PointingHandCursor)
+            b.setStyleSheet(btn_css)
+            b.setEnabled(False)
+            lay.addWidget(b)
+        self.btn_sel_inv.clicked.connect(self.invertSelectionClicked.emit)
+        self.btn_sel_del.clicked.connect(self.deleteSelectionClicked.emit)
+        self.btn_sel_clear.clicked.connect(self.clearSelectionClicked.emit)
+
+        lay.addStretch(1)
+
+        self.lbl_zoom_val = QtWidgets.QLabel("36%")
+        self.lbl_zoom_val.setFixedWidth(44)
+        self.lbl_zoom_val.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        self.lbl_zoom_val.setStyleSheet("color: #8E99AD; font-size: 10px; font-weight: bold; border: none;")
+        lay.addWidget(self.lbl_zoom_val)
+
+    def _vsep(self):
+        sep = QtWidgets.QFrame(self)
+        sep.setFrameShape(QtWidgets.QFrame.VLine)
+        sep.setFixedHeight(16)
+        sep.setStyleSheet("background-color: #2B3140; border: none;")
+        return sep
+
+    def _on_rot_slider(self, val):
+        self.lbl_rot_val.setText(f"{int(val)}°")
+        self.rotationChanged.emit(float(val))
+
+    def _emit_sym(self, mode):
+        self._sym_mode = mode
+        self.symmetryModeChanged.emit(mode)
+
+    def set_rotation_silent(self, deg):
+        iv = int(round(deg))
+        self.slider_rot.blockSignals(True)
+        self.slider_rot.setValue(max(-180, min(180, iv)))
+        self.slider_rot.blockSignals(False)
+        self.lbl_rot_val.setText(f"{iv}°")
+
+    def set_symmetry_silent(self, mode):
+        self._sym_mode = mode
+        mapping = {"none": self.btn_sym_off, "vertical": self.btn_sym_vert, "radial6": self.btn_sym_rad6}
+        btn = mapping.get(mode, self.btn_sym_off)
+        btn.blockSignals(True)
+        btn.setChecked(True)
+        btn.blockSignals(False)
+
+    def set_selection_active(self, active):
+        active = bool(active)
+        for b in (self.btn_sel_inv, self.btn_sel_del, self.btn_sel_clear):
+            b.setEnabled(active)
+        if active:
+            hl = (
+                "QPushButton { background-color: #1F3B5C; color: #EAF4FF; border: 1px solid #4BA3F7; "
+                "border-radius: 4px; padding: 3px 7px; font-size: 10px; font-weight: bold; }"
+                "QPushButton:hover { background-color: #2B527F; color: #FFFFFF; }"
+            )
+            for b in (self.btn_sel_inv, self.btn_sel_del, self.btn_sel_clear):
+                b.setStyleSheet(hl)
+        else:
+            dis = (
+                "QPushButton { background-color: #232732; color: #CFD8E8; border: 1px solid #323949; "
+                "border-radius: 4px; padding: 3px 7px; font-size: 10px; }"
+                "QPushButton:disabled { background-color: #1C1F27; color: #545D6E; border-color: #252933; }"
+            )
+            for b in (self.btn_sel_inv, self.btn_sel_del, self.btn_sel_clear):
+                b.setStyleSheet(dis)
+
+    def set_zoom_silent(self, zoom):
+        self.lbl_zoom_val.setText(f"{int(round(zoom * 100))}%")
+
+    def retranslate(self, lang):
+        self._lang = lang
+        s = STRINGS[lang]
+        self.lbl_rot.setText(s["draw_rot_lbl"])
+        self.lbl_rot.setToolTip(s["draw_rot_tip"])
+        self.slider_rot.setToolTip(s["draw_rot_tip"])
+        self.btn_rot_reset.setText(s["draw_rot_reset"])
+        self.lbl_sym.setText(s["draw_sym_lbl"])
+        self.lbl_sym.setToolTip(s["draw_sym_tip"])
+        self.btn_sym_off.setText(s["draw_sym_off"])
+        self.btn_sym_vert.setText(s["draw_sym_vert"])
+        self.btn_sym_rad6.setText(s["draw_sym_rad6"])
+        self.btn_sel_inv.setText(s["draw_sel_inv"])
+        self.btn_sel_del.setText(s["draw_sel_del"])
+        self.btn_sel_clear.setText(s["draw_sel_none"])

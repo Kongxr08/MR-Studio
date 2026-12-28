@@ -84,9 +84,23 @@ PIP_KEYFRAME_ANIMS = [
     ("talk_bounce", "vid_anim_talk"),
     ("shake_hit", "vid_anim_shake"),
     ("float_idle", "vid_anim_float"),
+    ("custom", "vid_anim_custom"),
 ]
 
 POP_IN_DURATION = 0.42
+
+
+def pip_custom_keyframe_state(pip, te):
+    """Smooth cubic ease-in-out interpolation between custom Start -> End keyframes.
+    Returns (norm_cx, norm_cy, scale_mult, opacity_01)."""
+    dur = max(0.05, float(getattr(pip, "duration", 1.0)))
+    u = max(0.0, min(1.0, float(te) / dur))
+    e = u * u * (3.0 - 2.0 * u)
+    nx = float(pip.kf_start_x) + (float(pip.kf_end_x) - float(pip.kf_start_x)) * e
+    ny = float(pip.kf_start_y) + (float(pip.kf_end_y) - float(pip.kf_start_y)) * e
+    sc = float(pip.kf_start_scale) + (float(pip.kf_end_scale) - float(pip.kf_start_scale)) * e
+    op = float(pip.kf_start_opacity) + (float(pip.kf_end_opacity) - float(pip.kf_start_opacity)) * e
+    return nx, ny, max(0.15, sc), max(0.0, min(1.0, op))
 
 
 def pip_pop_scale(te):
@@ -625,6 +639,14 @@ class PiPOverlayItem:
         chroma_key="none",  # "none", "green", "white"
         thumb_qimage=None,
         keyframe_anim="none",  # see PIP_KEYFRAME_ANIMS
+        kf_start_x=0.20,
+        kf_start_y=0.58,
+        kf_start_scale=0.85,
+        kf_start_opacity=1.0,
+        kf_end_x=0.76,
+        kf_end_y=0.44,
+        kf_end_scale=1.15,
+        kf_end_opacity=1.0,
     ):
         self.uid = uuid.uuid4().hex[:10]
         self.source_path = source_path
@@ -637,6 +659,14 @@ class PiPOverlayItem:
         self.chroma_key = chroma_key
         self.thumb = thumb_qimage
         self.keyframe_anim = keyframe_anim if keyframe_anim in {a for a, _ in PIP_KEYFRAME_ANIMS} else "none"
+        self.kf_start_x = max(0.0, min(1.0, float(kf_start_x)))
+        self.kf_start_y = max(0.0, min(1.0, float(kf_start_y)))
+        self.kf_start_scale = max(0.2, min(2.0, float(kf_start_scale)))
+        self.kf_start_opacity = max(0.0, min(1.0, float(kf_start_opacity)))
+        self.kf_end_x = max(0.0, min(1.0, float(kf_end_x)))
+        self.kf_end_y = max(0.0, min(1.0, float(kf_end_y)))
+        self.kf_end_scale = max(0.2, min(2.0, float(kf_end_scale)))
+        self.kf_end_opacity = max(0.0, min(1.0, float(kf_end_opacity)))
 
     def to_dict(self):
         return {
@@ -649,6 +679,14 @@ class PiPOverlayItem:
             "scale_pct": self.scale_pct,
             "chroma_key": self.chroma_key,
             "keyframe_anim": self.keyframe_anim,
+            "kf_start_x": self.kf_start_x,
+            "kf_start_y": self.kf_start_y,
+            "kf_start_scale": self.kf_start_scale,
+            "kf_start_opacity": self.kf_start_opacity,
+            "kf_end_x": self.kf_end_x,
+            "kf_end_y": self.kf_end_y,
+            "kf_end_scale": self.kf_end_scale,
+            "kf_end_opacity": self.kf_end_opacity,
         }
 
     def clone(self):
@@ -656,6 +694,110 @@ class PiPOverlayItem:
         c.uid = self.uid
         c.thumb = self.thumb.copy() if (self.thumb is not None and not self.thumb.isNull()) else None
         return c
+
+
+class SubtitleSegmentItem:
+    """T1 Independent Timeline Subtitle Track Segment (arbitrary start/duration across any clips)."""
+
+    def __init__(
+        self,
+        text="",
+        start_time=0.0,
+        duration=2.0,
+        sub_size=36,
+        sub_color="#FFFFFF",
+        sub_stroke=3,
+        sub_pos="bottom",
+        sub_box=True,
+    ):
+        self.uid = uuid.uuid4().hex[:10]
+        self.text = text or ""
+        self.start_time = max(0.0, float(start_time))
+        self.duration = max(0.25, float(duration))
+        self.sub_size = max(14, min(96, int(sub_size)))
+        self.sub_color = sub_color or "#FFFFFF"
+        self.sub_stroke = max(0, min(12, int(sub_stroke)))
+        self.sub_pos = sub_pos if sub_pos in ("bottom", "center", "top") else "bottom"
+        self.sub_box = bool(sub_box)
+
+    def to_dict(self):
+        return {
+            "text": self.text,
+            "start_time": self.start_time,
+            "duration": self.duration,
+            "sub_size": self.sub_size,
+            "sub_color": self.sub_color,
+            "sub_stroke": self.sub_stroke,
+            "sub_pos": self.sub_pos,
+            "sub_box": self.sub_box,
+        }
+
+    def clone(self):
+        c = SubtitleSegmentItem(**self.to_dict())
+        c.uid = self.uid
+        return c
+
+
+class MRAudioPreviewPlayer:
+    """Zero-dependency Windows winmm.dll MCI audio player for real-time synchronized timeline playback."""
+
+    def __init__(self, alias="mr_vid_prev_aud"):
+        self.alias = alias
+        self._opened_path = ""
+        self._is_playing = False
+        self._mci = None
+        if os.name == "nt":
+            try:
+                self._mci = ctypes.windll.winmm.mciSendStringW
+                self._mci.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint, ctypes.c_void_p]
+                self._mci.restype = ctypes.c_uint
+            except Exception:
+                self._mci = None
+
+    def _send(self, cmd):
+        if self._mci is None:
+            return -1
+        buf = ctypes.create_unicode_buffer(256)
+        try:
+            return int(self._mci(cmd, buf, 255, None))
+        except Exception:
+            return -1
+
+    def load(self, wav_path):
+        if not wav_path or not os.path.exists(wav_path):
+            self.close()
+            return False
+        abs_p = os.path.abspath(wav_path)
+        if self._opened_path == abs_p:
+            return True
+        self.close()
+        rc = self._send(f'open "{abs_p}" type waveaudio alias {self.alias}')
+        if rc == 0:
+            self._send(f"set {self.alias} time format milliseconds")
+            self._opened_path = abs_p
+            return True
+        return False
+
+    def play_from(self, sec):
+        if not self._opened_path:
+            return False
+        ms = max(0, int(round(float(sec) * 1000.0)))
+        self._send(f"stop {self.alias}")
+        rc = self._send(f"play {self.alias} from {ms}")
+        self._is_playing = (rc == 0)
+        return self._is_playing
+
+    def stop(self):
+        if self._opened_path:
+            self._send(f"stop {self.alias}")
+        self._is_playing = False
+
+    def close(self):
+        if self._opened_path:
+            self._send(f"stop {self.alias}")
+            self._send(f"close {self.alias}")
+        self._opened_path = ""
+        self._is_playing = False
 
 
 class MRTimelapseRecorder:
@@ -1281,9 +1423,6 @@ class MRVideoEngine:
         ]
 
         rp = clip.build_retouch_params()
-        lut_768 = rp.build_bgr_lut_768()
-        hsl_1080 = rp.build_hsl_lut_1080()
-        p_16 = rp.build_params_floats_16()
 
         fitted_paint = None
         if clip.has_paint_overlay():
@@ -1298,10 +1437,8 @@ class MRVideoEngine:
             qp.end()
 
         frame_bytes = target_w * target_h * 4
-        bpl = target_w * 4
-        src_buf = (ctypes.c_uint8 * frame_bytes)()
-        dst_img = QtGui.QImage(target_w, target_h, QtGui.QImage.Format_ARGB32)
-        dst_ptr = ctypes.c_void_p(int(dst_img.bits()))
+        src_img = QtGui.QImage(target_w, target_h, QtGui.QImage.Format_ARGB32)
+        src_ptr = int(src_img.bits())
 
         dec = subprocess.Popen(dec_cmd, stdout=subprocess.PIPE, creationflags=CREATE_NO_WINDOW)
         enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, creationflags=CREATE_NO_WINDOW)
@@ -1310,12 +1447,8 @@ class MRVideoEngine:
                 chunk = dec.stdout.read(frame_bytes)
                 if not chunk or len(chunk) < frame_bytes:
                     break
-                ctypes.memmove(src_buf, chunk, frame_bytes)
-                NATIVE_DSP.lib.mr_process_photo_pipeline(
-                    ctypes.byref(src_buf), dst_ptr,
-                    target_w, target_h, bpl,
-                    ctypes.byref(lut_768), ctypes.byref(hsl_1080), ctypes.byref(p_16),
-                )
+                ctypes.memmove(ctypes.c_void_p(src_ptr), chunk, frame_bytes)
+                dst_img = apply_retouch_params_to_qimage(src_img, rp, allow_mask_overlay=False)
                 if fitted_paint is not None:
                     qp = QtGui.QPainter(dst_img)
                     qp.drawImage(0, 0, fitted_paint)
@@ -1365,11 +1498,119 @@ class MRVideoEngine:
         res = subprocess.run(cmd, capture_output=True, creationflags=CREATE_NO_WINDOW)
         return res.returncode == 0 and os.path.exists(output_path)
 
+    def render_t1_subtitle_png(self, seg, width, height):
+        """Renders one independent T1 SubtitleSegmentItem as a crisp anti-aliased transparent PNG."""
+        txt = (getattr(seg, "text", "") or "").strip()
+        if not txt:
+            return None
+        dummy = VideoClipItem(
+            source_path="",
+            subtitle=txt,
+            sub_size=seg.sub_size,
+            sub_color=seg.sub_color,
+            sub_stroke=seg.sub_stroke,
+            sub_pos=seg.sub_pos,
+            sub_box=seg.sub_box,
+        )
+        return self.render_styled_subtitle_png(dummy, width, height)
+
+    def build_preview_audio_wav(self, clips, bgm_path=None, bgm_volume=0.75):
+        """Rapidly mixes active V1 clip audio + BGM into a cached 44.1kHz stereo WAV for real-time sync playback."""
+        has_bgm = bool(bgm_path and os.path.exists(bgm_path) and float(bgm_volume) > 0.01)
+        has_clip_aud = any((not c.is_image) and c.has_audio and (not c.muted) and c.volume > 0.01 for c in (clips or []))
+        if not has_bgm and not has_clip_aud:
+            return None
+
+        tot_dur = 0.0
+        for idx, c in enumerate(clips or []):
+            eff = c.effective_duration
+            if idx == 0:
+                tot_dur = eff
+            else:
+                tr = min(c.transition_dur, tot_dur * 0.4, eff * 0.4) if c.transition != "none" else 0.0
+                tot_dur += max(0.05, eff - tr)
+        if tot_dur <= 0.1:
+            return None
+
+        out_wav = os.path.join(self.work_dir(), f"preview_mix_{uuid.uuid4().hex[:8]}.wav")
+        temp_wavs = []
+        try:
+            seg_wavs = []
+            for idx, c in enumerate(clips or []):
+                eff = c.effective_duration
+                use_aud = (not c.is_image) and c.has_audio and (not c.muted) and c.volume > 0.01
+                sw = os.path.join(self.work_dir(), f"paud_{idx}_{uuid.uuid4().hex[:5]}.wav")
+                temp_wavs.append(sw)
+                if use_aud:
+                    raw_dur = max(0.15, c.trim_out - c.trim_in)
+                    af = []
+                    if c.reverse:
+                        af.append("areverse")
+                    af.extend(self._build_atempo_chain(c.speed))
+                    if abs(c.volume - 1.0) > 0.01:
+                        af.append(f"volume={c.volume:.2f}")
+                    af.append("aresample=44100,aformat=channel_layouts=stereo")
+                    cmd = [
+                        FFMPEG_BIN, "-y",
+                        "-ss", f"{c.trim_in:.3f}", "-t", f"{raw_dur:.3f}",
+                        "-i", c.source_path, "-vn",
+                        "-af", ",".join(af),
+                        "-t", f"{eff:.3f}", "-ar", "44100", "-ac", "2", sw,
+                    ]
+                    r = subprocess.run(cmd, capture_output=True, creationflags=CREATE_NO_WINDOW)
+                    if r.returncode != 0 or not os.path.exists(sw):
+                        sw = self._make_silence_wav(eff)
+                        temp_wavs.append(sw)
+                else:
+                    sw = self._make_silence_wav(eff)
+                    temp_wavs.append(sw)
+                seg_wavs.append(sw)
+
+            joined_wav = os.path.join(self.work_dir(), f"paud_join_{uuid.uuid4().hex[:6]}.wav")
+            temp_wavs.append(joined_wav)
+            if len(seg_wavs) == 1:
+                shutil.copy2(seg_wavs[0], joined_wav)
+            else:
+                cmd_j = [FFMPEG_BIN, "-y"]
+                for s_w in seg_wavs:
+                    cmd_j += ["-i", s_w]
+                cat_in = "".join(f"[{i}:a]" for i in range(len(seg_wavs)))
+                cmd_j += [
+                    "-filter_complex", f"{cat_in}concat=n={len(seg_wavs)}:v=0:a=1[aj]",
+                    "-map", "[aj]", "-ar", "44100", "-ac", "2", joined_wav,
+                ]
+                subprocess.run(cmd_j, capture_output=True, creationflags=CREATE_NO_WINDOW, check=True)
+
+            if has_bgm:
+                cmd_m = [
+                    FFMPEG_BIN, "-y",
+                    "-i", joined_wav,
+                    "-stream_loop", "-1", "-i", bgm_path,
+                    "-filter_complex",
+                    f"[1:a]volume={float(bgm_volume):.2f},aresample=44100,aformat=channel_layouts=stereo[ab];"
+                    f"[0:a][ab]amix=inputs=2:duration=first:dropout_transition=1[am]",
+                    "-map", "[am]", "-t", f"{tot_dur:.3f}", "-ar", "44100", "-ac", "2", out_wav,
+                ]
+                subprocess.run(cmd_m, capture_output=True, creationflags=CREATE_NO_WINDOW, check=True)
+            else:
+                shutil.copy2(joined_wav, out_wav)
+            return out_wav if os.path.exists(out_wav) else None
+        except Exception:
+            return None
+        finally:
+            for tw in temp_wavs:
+                try:
+                    if os.path.exists(tw):
+                        os.remove(tw)
+                except OSError:
+                    pass
+
     def export_timeline(
         self,
         clips,
         output_path,
         pip_overlays=None,
+        subtitle_segments=None,
         target_w=1280,
         target_h=720,
         fps=30,
@@ -1621,36 +1862,62 @@ class MRVideoEngine:
                     t1 = pip.start_time + pip.duration
                     pad_x = pad_y = 0
 
-                    if anim == "zoom_pop" and ph is not None:
-                        seq_pattern, seq_files, box_w, box_h = self._render_pip_pop_sequence(src_q, pw, ph, fps)
-                        temp_files.extend(seq_files)
-                        cmd_pip += ["-framerate", str(int(fps)), "-start_number", "0", "-i", seq_pattern]
-                        p_chain = [f"setpts=PTS+{t0:.3f}/TB"]
-                        pad_x = (box_w - pw) // 2
-                        pad_y = (box_h - ph) // 2
-                    else:
+                    if anim == "custom":
+                        # Smooth Start -> End Keyframe interpolation for X, Y, Scale & Opacity
+                        avg_sc = 0.5 * (float(pip.kf_start_scale) + float(pip.kf_end_scale))
+                        pw = max(32, int(round(pw * avg_sc / 2.0)) * 2)
+                        if not src_q.isNull():
+                            ph = max(2, int(round(pw * src_q.height() / max(1, src_q.width()) / 2)) * 2)
                         if pip.is_image:
                             cmd_pip += ["-loop", "1", "-t", f"{timeline_dur:.3f}", "-i", pip.source_path]
                         else:
                             cmd_pip += ["-stream_loop", "-1", "-t", f"{timeline_dur:.3f}", "-i", pip.source_path]
                         p_chain = [f"scale={pw}:{ph}" if ph else f"scale={pw}:-2"]
+                        if pip.chroma_key == "green":
+                            p_chain.append("colorkey=0x00FF00:0.28:0.12")
+                        elif pip.chroma_key == "white":
+                            p_chain.append("colorkey=0xFFFFFF:0.16:0.08")
+                        avg_op = max(0.05, min(1.0, 0.5 * (float(pip.kf_start_opacity) + float(pip.kf_end_opacity))))
+                        if avg_op < 0.99:
+                            p_chain.append(f"format=rgba,colorchannelmixer=aa={avg_op:.2f}")
+                        wv = str(pw) if ph else "w"
+                        hv = str(ph) if ph else "h"
+                        u_e = f"min(1,max(0,(t-{t0:.3f})/{max(0.05, float(pip.duration)):.3f}))"
+                        sx_e = f"({float(pip.kf_start_x):.3f}+({float(pip.kf_end_x) - float(pip.kf_start_x):.3f})*{u_e})"
+                        sy_e = f"({float(pip.kf_start_y):.3f}+({float(pip.kf_end_y) - float(pip.kf_start_y):.3f})*{u_e})"
+                        x_expr = f"W*{sx_e}-({wv})/2"
+                        y_expr = f"H*{sy_e}-({hv})/2"
+                    else:
+                        if anim == "zoom_pop" and ph is not None:
+                            seq_pattern, seq_files, box_w, box_h = self._render_pip_pop_sequence(src_q, pw, ph, fps)
+                            temp_files.extend(seq_files)
+                            cmd_pip += ["-framerate", str(int(fps)), "-start_number", "0", "-i", seq_pattern]
+                            p_chain = [f"setpts=PTS+{t0:.3f}/TB"]
+                            pad_x = (box_w - pw) // 2
+                            pad_y = (box_h - ph) // 2
+                        else:
+                            if pip.is_image:
+                                cmd_pip += ["-loop", "1", "-t", f"{timeline_dur:.3f}", "-i", pip.source_path]
+                            else:
+                                cmd_pip += ["-stream_loop", "-1", "-t", f"{timeline_dur:.3f}", "-i", pip.source_path]
+                            p_chain = [f"scale={pw}:{ph}" if ph else f"scale={pw}:-2"]
 
-                    if pip.chroma_key == "green":
-                        p_chain.append("colorkey=0x00FF00:0.28:0.12")
-                    elif pip.chroma_key == "white":
-                        p_chain.append("colorkey=0xFFFFFF:0.16:0.08")
+                        if pip.chroma_key == "green":
+                            p_chain.append("colorkey=0x00FF00:0.28:0.12")
+                        elif pip.chroma_key == "white":
+                            p_chain.append("colorkey=0xFFFFFF:0.16:0.08")
 
-                    wv = str(pw) if ph else "w"
-                    hv = str(ph) if ph else "h"
-                    bx, by = {
-                        "br": (f"W-{wv}-28", f"H-{hv}-28"),
-                        "tr": (f"W-{wv}-28", "28"),
-                        "tl": ("28", "28"),
-                        "center": (f"(W-{wv})/2", f"(H-{hv})/2"),
-                    }.get(pip.position, (f"W-{wv}-28", f"H-{hv}-28"))
-                    dx_e, dy_e = pip_keyframe_ffmpeg_exprs(anim, t0)
-                    x_expr = f"{bx}+({dx_e})-{pad_x}"
-                    y_expr = f"{by}+({dy_e})-{pad_y}"
+                        wv = str(pw) if ph else "w"
+                        hv = str(ph) if ph else "h"
+                        bx, by = {
+                            "br": (f"W-{wv}-28", f"H-{hv}-28"),
+                            "tr": (f"W-{wv}-28", "28"),
+                            "tl": ("28", "28"),
+                            "center": (f"(W-{wv})/2", f"(H-{hv})/2"),
+                        }.get(pip.position, (f"W-{wv}-28", f"H-{hv}-28"))
+                        dx_e, dy_e = pip_keyframe_ffmpeg_exprs(anim, t0)
+                        x_expr = f"{bx}+({dx_e})-{pad_x}"
+                        y_expr = f"{by}+({dy_e})-{pad_y}"
 
                     p_lbl = f"[pip{idx}]"
                     v_next = f"[vpip{idx}]"
@@ -1675,6 +1942,42 @@ class MRVideoEngine:
                     pip_ready_mp4 = pip_out
                 else:
                     self.last_pip_stage_error = res_p.stderr.decode("utf-8", errors="replace")[-600:]
+
+            # -------- Stage 3.5: Composite T1 Independent Subtitle Track Segments --------
+            subtitle_segments = [s for s in (subtitle_segments or []) if (s.text or "").strip()]
+            if subtitle_segments and not is_audio_only:
+                t1_out = os.path.join(self.work_dir(), f"t1_subs_{uuid.uuid4().hex[:6]}.mp4")
+                temp_files.append(t1_out)
+                cmd_t1 = [FFMPEG_BIN, "-y", "-i", pip_ready_mp4]
+                fc_t1 = []
+                cur_v = "[0:v]"
+                in_i = 1
+                for idx, seg in enumerate(subtitle_segments):
+                    spng = self.render_t1_subtitle_png(seg, target_w, target_h)
+                    if not spng:
+                        continue
+                    temp_files.append(spng)
+                    cmd_t1 += ["-loop", "1", "-t", f"{timeline_dur:.3f}", "-i", spng]
+                    t0 = max(0.0, float(seg.start_time))
+                    t1 = t0 + max(0.25, float(seg.duration))
+                    v_next = f"[vt1_{idx}]"
+                    fc_t1.append(
+                        f"{cur_v}[{in_i}:v]overlay=0:0:enable='between(t,{t0:.3f},{t1:.3f})',format=yuv420p{v_next}"
+                    )
+                    cur_v = v_next
+                    in_i += 1
+                if fc_t1:
+                    cmd_t1 += [
+                        "-filter_complex", ";".join(fc_t1),
+                        "-map", cur_v, "-map", "0:a",
+                        "-c:v", "libopenh264", "-b:v", bitrate,
+                        "-c:a", "copy",
+                        "-t", f"{timeline_dur:.3f}",
+                        t1_out,
+                    ]
+                    res_t1 = subprocess.run(cmd_t1, capture_output=True, creationflags=CREATE_NO_WINDOW)
+                    if res_t1.returncode == 0 and os.path.exists(t1_out):
+                        pip_ready_mp4 = t1_out
 
             if progress_cb:
                 progress_cb(93)

@@ -5,9 +5,9 @@ echo === Building MR Studio Native C DSP & Windows Launcher ===
 rem 1. Compile Native C (-O3 SIMD) Photo Retouch DSP DLL
 set "GCC=D:\msys2\ucrt64\bin\gcc.exe"
 if not exist "%GCC%" set "GCC=gcc"
-"%GCC%" -O3 -ffast-math -shared -static-libgcc -Wall src\mr_retouch_dsp.c -o mr_app\mr_retouch_dsp_v5.dll -lm
+"%GCC%" -O3 -ffast-math -shared -static-libgcc -Wall src\mr_retouch_dsp.c -o mr_app\mr_retouch_dsp_v6.dll -lm
 if errorlevel 1 (
-    echo [ERROR] Failed to compile mr_retouch_dsp_v5.dll
+    echo [ERROR] Failed to compile mr_retouch_dsp_v6.dll
     exit /b 1
 )
 
@@ -19,4 +19,4 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo === Build Successful: MR.exe + mr_app\mr_retouch_dsp_v5.dll ===
+echo === Build Successful: MR.exe + mr_app\mr_retouch_dsp_v6.dll ===

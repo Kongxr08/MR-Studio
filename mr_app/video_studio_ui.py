@@ -2,21 +2,32 @@ import ctypes
 import json
 import math
 import os
+import time
 import uuid
 from PyQt5 import QtCore, QtGui, QtWidgets
 from .engine import MRBrushEngine
 from .i18n import STRINGS
-from .retouch_engine import BRUSH_MODE_MAP, HSL_BANDS, NATIVE_DSP
+from .retouch_engine import (
+    BRUSH_MODE_MAP,
+    HSL_BANDS,
+    NATIVE_DSP,
+    RetouchParams,
+    load_cube_lut_file,
+    load_user_retouch_presets,
+)
 from .video_engine import (
     FILTER_PRESETS,
     MOTION_PRESETS,
     PIP_KEYFRAME_ANIMS,
     PIP_POSITIONS,
     TRANSITION_PRESETS,
+    MRAudioPreviewPlayer,
     MRVideoEngine,
     PiPOverlayItem,
+    SubtitleSegmentItem,
     VideoClipItem,
     parse_srt_file,
+    pip_custom_keyframe_state,
     pip_keyframe_offsets,
     preview_grade_qimage,
     transform_raw_frame_qimage,
@@ -90,6 +101,7 @@ class VideoMonitorWidget(QtWidgets.QWidget):
         self._active_clip = None
         self._clip_progress = 0.0
         self._pip_renders = []
+        self._t1_subs = []
         self._show_safe_grid = False
         self._empty_hint = ""
 
@@ -151,12 +163,13 @@ class VideoMonitorWidget(QtWidgets.QWidget):
         self.split_compare = bool(enabled)
         self.update()
 
-    def set_monitor_state(self, graded_qimg, raw_qimg=None, clip=None, clip_progress=0.0, pip_renders=None, global_time=None):
+    def set_monitor_state(self, graded_qimg, raw_qimg=None, clip=None, clip_progress=0.0, pip_renders=None, global_time=None, t1_subs=None):
         self._frame = graded_qimg if graded_qimg is not None else QtGui.QImage()
         self._raw_frame = raw_qimg if (raw_qimg is not None and not raw_qimg.isNull()) else self._frame
         self._active_clip = clip
         self._clip_progress = max(0.0, min(1.0, float(clip_progress)))
         self._pip_renders = pip_renders or []
+        self._t1_subs = t1_subs or []
         if global_time is not None:
             self._global_time = float(global_time)
         self.update()
@@ -288,37 +301,55 @@ class VideoMonitorWidget(QtWidgets.QWidget):
                         p.drawImage(dest, self._tinted_cel(ghost, tint))
                         p.setOpacity(1.0)
 
-        # Draw active V2 Picture-in-Picture / Cutout overlays (with live keyframe motion!)
+        # Draw active V2 Picture-in-Picture / Cutout overlays (with live preset OR custom start->end keyframe motion!)
         for pip_img, pip_item, is_sel in self._pip_renders:
             if pip_img is None or pip_img.isNull():
                 continue
             pw = max(24, int(round(dw * (pip_item.scale_pct / 100.0))))
             ph = max(24, int(round(pw * pip_img.height() / max(1, pip_img.width()))))
-            pad = max(10, int(round(dw * 0.025)))
-            if pip_item.position == "tr":
-                px, py = dest.right() - pw - pad, dest.top() + pad
-            elif pip_item.position == "tl":
-                px, py = dest.left() + pad, dest.top() + pad
-            elif pip_item.position == "center":
-                px, py = dest.center().x() - pw // 2, dest.center().y() - ph // 2
-            else:
-                px, py = dest.right() - pw - pad, dest.bottom() - ph - pad
             te = self._global_time - pip_item.start_time
-            kdx, kdy, ksc = pip_keyframe_offsets(getattr(pip_item, "keyframe_anim", "none"), te, dw, dh)
-            sw, sh = pw * ksc, ph * ksc
-            pip_rect = QtCore.QRectF(px + kdx + (pw - sw) * 0.5, py + kdy + (ph - sh) * 0.5, sw, sh)
-            p.drawImage(pip_rect, pip_img)
+            anim_id = getattr(pip_item, "keyframe_anim", "none")
+            if anim_id == "custom":
+                nx, ny, ksc, kop = pip_custom_keyframe_state(pip_item, te)
+                sw, sh = pw * ksc, ph * ksc
+                cx_p = dest.left() + dw * nx
+                cy_p = dest.top() + dh * ny
+                pip_rect = QtCore.QRectF(cx_p - sw * 0.5, cy_p - sh * 0.5, sw, sh)
+                p.save()
+                p.setOpacity(kop)
+                p.drawImage(pip_rect, pip_img)
+                p.restore()
+            else:
+                pad = max(10, int(round(dw * 0.025)))
+                if pip_item.position == "tr":
+                    px, py = dest.right() - pw - pad, dest.top() + pad
+                elif pip_item.position == "tl":
+                    px, py = dest.left() + pad, dest.top() + pad
+                elif pip_item.position == "center":
+                    px, py = dest.center().x() - pw // 2, dest.center().y() - ph // 2
+                else:
+                    px, py = dest.right() - pw - pad, dest.bottom() - ph - pad
+                kdx, kdy, ksc = pip_keyframe_offsets(anim_id, te, dw, dh)
+                sw, sh = pw * ksc, ph * ksc
+                pip_rect = QtCore.QRectF(px + kdx + (pw - sw) * 0.5, py + kdy + (ph - sh) * 0.5, sw, sh)
+                p.drawImage(pip_rect, pip_img)
             if is_sel:
                 p.setPen(QtGui.QPen(QtGui.QColor("#C28BFF"), 2.0, QtCore.Qt.DashLine))
                 p.setBrush(QtCore.Qt.NoBrush)
                 p.drawRect(pip_rect)
 
-        # Draw live styled stroked subtitle
+        # Draw live styled stroked subtitles (Clip subtitle + Independent T1 Subtitle Track segments)
+        sub_objs = []
         clip = self._active_clip
         if clip is not None and (clip.subtitle or "").strip():
-            txt = clip.subtitle.strip()
+            sub_objs.append((clip.subtitle.strip(), clip.sub_size, clip.sub_pos, clip.sub_box, clip.sub_stroke, clip.sub_color))
+        for seg in self._t1_subs:
+            if (seg.text or "").strip():
+                sub_objs.append((seg.text.strip(), seg.sub_size, seg.sub_pos, seg.sub_box, seg.sub_stroke, seg.sub_color))
+
+        for txt, s_sz, s_pos, s_box, s_stroke, s_col in sub_objs:
             scale_f = dh / 720.0
-            px_sz = max(13, int(round(clip.sub_size * scale_f)))
+            px_sz = max(13, int(round(s_sz * scale_f)))
             sf = QtGui.QFont("Microsoft YaHei UI", 10)
             sf.setPixelSize(px_sz)
             sf.setWeight(QtGui.QFont.Bold)
@@ -334,15 +365,15 @@ class VideoMonitorWidget(QtWidgets.QWidget):
             th = fm.height()
 
             cx = dest.center().x()
-            if clip.sub_pos == "top":
+            if s_pos == "top":
                 cy = dest.top() + max(th + 14.0, dh * 0.11)
-            elif clip.sub_pos == "center":
+            elif s_pos == "center":
                 cy = dest.center().y()
             else:
                 cy = dest.bottom() - max(th * 0.7 + 12.0, dh * 0.085)
 
             pill = QtCore.QRectF(cx - tw / 2.0 - 14.0, cy - th / 2.0 - 5.0, tw + 28.0, th + 10.0)
-            if clip.sub_box:
+            if s_box:
                 p.setPen(QtCore.Qt.NoPen)
                 p.setBrush(QtGui.QColor(10, 13, 20, 178))
                 p.drawRoundedRect(pill, 6.0, 6.0)
@@ -351,13 +382,13 @@ class VideoMonitorWidget(QtWidgets.QWidget):
             tx = cx - tw / 2.0
             ty = cy + fm.ascent() - th / 2.0
             path.addText(QtCore.QPointF(tx, ty), sf, txt)
-            if clip.sub_stroke > 0:
-                sw = max(1.2, clip.sub_stroke * 1.5 * scale_f)
+            if s_stroke > 0:
+                sw_p = max(1.2, s_stroke * 1.5 * scale_f)
                 p.strokePath(
                     path,
-                    QtGui.QPen(QtGui.QColor("#0B0E14"), sw, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin),
+                    QtGui.QPen(QtGui.QColor("#0B0E14"), sw_p, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin),
                 )
-            p.fillPath(path, QtGui.QBrush(QtGui.QColor(clip.sub_color or "#FFFFFF")))
+            p.fillPath(path, QtGui.QBrush(QtGui.QColor(s_col or "#FFFFFF")))
 
         # Optional Broadcast Rule-of-Thirds & Title Safe Grid
         if self._show_safe_grid:
@@ -620,8 +651,19 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self._global_time = 0.0
         self._play_clip_time = 0.0
         self._play_timer = QtCore.QTimer(self)
-        self._play_timer.setInterval(65)
+        self._play_timer.setInterval(50)
         self._play_timer.timeout.connect(self._on_play_tick)
+        self._play_wall_start = 0.0
+        self._play_timeline_start = 0.0
+
+        self.subtitle_segments = []
+        self.selected_t1_idx = -1
+        self._audio_player = MRAudioPreviewPlayer()
+        self._audio_cache_sig = None
+        self._audio_cache_wav = None
+        self._shared_retouch_presets_cache = []
+        self._v1_trim_undo_pushed = False
+        self._t1_drag_undo_pushed = False
 
         self._preset_btns = {}
         self._hsl_band_btns = {}
@@ -966,9 +1008,14 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.slider_zoom.valueChanged.connect(self.timeline.set_zoom_px_per_sec)
         self.timeline.globalTimeScrubbed.connect(self.seek_global_time)
         self.timeline.v1ClipSelected.connect(self.select_clip)
+        self.timeline.v1ClipTrimmed.connect(self._on_v1_clip_trimmed_on_timeline)
+        self.timeline.v1ClipReordered.connect(self._on_v1_clip_reordered_on_timeline)
         self.timeline.v2PipSelected.connect(self.select_pip)
         self.timeline.v2PipDragStarted.connect(self._push_undo_snapshot)
         self.timeline.v2PipMoved.connect(self._on_pip_dragged_on_timeline)
+        self.timeline.v2PipResized.connect(self._on_pip_resized_on_timeline)
+        self.timeline.t1SubSelected.connect(self.select_t1_subtitle)
+        self.timeline.t1SubChanged.connect(self._on_t1_sub_changed_on_timeline)
         tl_lay.addWidget(self.timeline, 1)
 
         c_lay.addWidget(tl_box)
@@ -1158,6 +1205,44 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         pg.addWidget(self.cmb_pip_anim, 5, 1)
         p_lay.addLayout(pg)
 
+        # Contextual Custom Start -> End Keyframe Controls (visible when keyframe_anim == "custom")
+        self.pip_custom_kf_box = QtWidgets.QFrame(self.pip_box)
+        self.pip_custom_kf_box.setStyleSheet(
+            "QFrame { background-color: #151120; border: 1px solid #3C2C5C; border-radius: 4px; }"
+        )
+        kf_lay = QtWidgets.QVBoxLayout(self.pip_custom_kf_box)
+        kf_lay.setContentsMargins(6, 5, 6, 5)
+        kf_lay.setSpacing(4)
+        self.lbl_kf_start = QtWidgets.QLabel("Start KF")
+        self.lbl_kf_start.setStyleSheet("color: #B49CE0; font-size: 9px; font-weight: bold; border: none;")
+        kf_lay.addWidget(self.lbl_kf_start)
+        s_row = QtWidgets.QHBoxLayout()
+        s_row.setSpacing(3)
+        self.sp_kf_sx = self._make_dspin(0.0, 1.0, 0.05)
+        self.sp_kf_sy = self._make_dspin(0.0, 1.0, 0.05)
+        self.sp_kf_ss = self._make_dspin(0.2, 2.0, 0.1)
+        self.sp_kf_so = self._make_dspin(0.0, 1.0, 0.1)
+        for sp in (self.sp_kf_sx, self.sp_kf_sy, self.sp_kf_ss, self.sp_kf_so):
+            sp.valueChanged.connect(self._on_pip_inspector_changed)
+            s_row.addWidget(sp)
+        kf_lay.addLayout(s_row)
+
+        self.lbl_kf_end = QtWidgets.QLabel("End KF")
+        self.lbl_kf_end.setStyleSheet("color: #7EE8D8; font-size: 9px; font-weight: bold; border: none;")
+        kf_lay.addWidget(self.lbl_kf_end)
+        e_row = QtWidgets.QHBoxLayout()
+        e_row.setSpacing(3)
+        self.sp_kf_ex = self._make_dspin(0.0, 1.0, 0.05)
+        self.sp_kf_ey = self._make_dspin(0.0, 1.0, 0.05)
+        self.sp_kf_es = self._make_dspin(0.2, 2.0, 0.1)
+        self.sp_kf_eo = self._make_dspin(0.0, 1.0, 0.1)
+        for sp in (self.sp_kf_ex, self.sp_kf_ey, self.sp_kf_es, self.sp_kf_eo):
+            sp.valueChanged.connect(self._on_pip_inspector_changed)
+            e_row.addWidget(sp)
+        kf_lay.addLayout(e_row)
+        self.pip_custom_kf_box.hide()
+        p_lay.addWidget(self.pip_custom_kf_box)
+
         self.btn_pip_del = self._make_small_btn(self.delete_selected_pip, danger=True)
         p_lay.addWidget(self.btn_pip_del)
 
@@ -1198,6 +1283,36 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             self._preset_btns[pid] = b
             lut_grid.addWidget(b, idx // 3, idx % 3)
         lay.addLayout(lut_grid)
+
+        # Shared Retouch Saved Presets & .cube 3D LUT Bridge (Feature 4)
+        self.lbl_shared_hdr = self._make_sec_label("SHARED RETOUCH PRESETS & .CUBE LUT")
+        lay.addWidget(self.lbl_shared_hdr)
+        sp_row = QtWidgets.QHBoxLayout()
+        sp_row.setSpacing(4)
+        self.cmb_shared_preset = QtWidgets.QComboBox()
+        self.cmb_shared_preset.activated.connect(self._on_shared_retouch_preset_selected)
+        self.btn_shared_refresh = self._make_small_btn(self.refresh_shared_retouch_presets)
+        self.btn_shared_refresh.setText("↻")
+        self.btn_shared_refresh.setFixedWidth(28)
+        sp_row.addWidget(self.cmb_shared_preset, 1)
+        sp_row.addWidget(self.btn_shared_refresh)
+        lay.addLayout(sp_row)
+
+        vlut_row = QtWidgets.QHBoxLayout()
+        vlut_row.setSpacing(4)
+        self.btn_vid_lut_load = self._make_action_btn(self.import_video_cube_lut_dialog, accent="purple")
+        self.btn_vid_lut_clear = self._make_small_btn(self.clear_video_cube_lut, danger=True)
+        self.btn_vid_lut_clear.setText("✕")
+        vlut_row.addWidget(self.btn_vid_lut_load, 1)
+        vlut_row.addWidget(self.btn_vid_lut_clear)
+        lay.addLayout(vlut_row)
+
+        self.lbl_vid_lut_name = QtWidgets.QLabel("Video 3D LUT: None")
+        self.lbl_vid_lut_name.setStyleSheet("color: #9FB2CE; font-size: 9px; border: none;")
+        lay.addWidget(self.lbl_vid_lut_name)
+        self.lbl_vid_lut_str, self.sld_vid_lut_str, self.val_vid_lut_str = self._add_grade_slider(
+            lay, 0, 150, 100, self._on_video_lut_strength_changed
+        )
 
         lay.addWidget(self._make_hline())
 
@@ -1270,7 +1385,34 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         page = QtWidgets.QWidget()
         lay = QtWidgets.QVBoxLayout(page)
         lay.setContentsMargins(9, 9, 9, 9)
-        lay.setSpacing(8)
+        lay.setSpacing(7)
+
+        # T1 Independent Subtitle Track Box (Feature 3)
+        self.lbl_t1_hdr = self._make_sec_label("INDEPENDENT SUBTITLE TRACK (T1)")
+        lay.addWidget(self.lbl_t1_hdr)
+        t1_row = QtWidgets.QHBoxLayout()
+        t1_row.setSpacing(5)
+        self.btn_t1_add = self._make_action_btn(self.add_t1_subtitle_at_playhead, accent="teal")
+        self.btn_t1_del = self._make_small_btn(self.delete_selected_t1_subtitle, danger=True)
+        t1_row.addWidget(self.btn_t1_add, 1)
+        t1_row.addWidget(self.btn_t1_del)
+        lay.addLayout(t1_row)
+
+        t1_time = QtWidgets.QHBoxLayout()
+        t1_time.setSpacing(5)
+        self.lbl_t1_start = self._make_field_label("Start (s)")
+        self.spin_t1_start = self._make_dspin(0.0, 7200.0, 0.1)
+        self.spin_t1_start.valueChanged.connect(self._on_t1_time_spin_changed)
+        self.lbl_t1_dur = self._make_field_label("Dur (s)")
+        self.spin_t1_dur = self._make_dspin(0.25, 600.0, 0.2)
+        self.spin_t1_dur.valueChanged.connect(self._on_t1_time_spin_changed)
+        t1_time.addWidget(self.lbl_t1_start)
+        t1_time.addWidget(self.spin_t1_start)
+        t1_time.addWidget(self.lbl_t1_dur)
+        t1_time.addWidget(self.spin_t1_dur)
+        lay.addLayout(t1_time)
+
+        lay.addWidget(self._make_hline())
 
         self.lbl_sub = self._make_field_label("Clip Caption / Dialogue")
         self.edit_sub = QtWidgets.QLineEdit()
@@ -1881,8 +2023,10 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         return {
             "clips": [c.clone() for c in self.clips],
             "pips": [p.clone() for p in self.pip_overlays],
+            "t1_subs": [s.clone() for s in self.subtitle_segments],
             "sel_v1": self.selected_idx,
             "sel_v2": self.selected_pip_idx,
+            "sel_t1": self.selected_t1_idx,
             "bgm": self.bgm_path,
             "bgm_vol": self.slider_bgm_vol.value(),
         }
@@ -1897,8 +2041,10 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.stop_playback_if_running()
         self.clips = [c.clone() for c in st["clips"]]
         self.pip_overlays = [p.clone() for p in st["pips"]]
+        self.subtitle_segments = [s.clone() for s in st.get("t1_subs", [])]
         self.selected_idx = min(st["sel_v1"], len(self.clips) - 1) if self.clips else -1
         self.selected_pip_idx = min(st["sel_v2"], len(self.pip_overlays) - 1) if self.pip_overlays else -1
+        self.selected_t1_idx = min(st.get("sel_t1", -1), len(self.subtitle_segments) - 1) if self.subtitle_segments else -1
         self._raw_frame_key = None
         self.set_bgm_file(st["bgm"], push_undo=False)
         self.slider_bgm_vol.setValue(st["bgm_vol"])
@@ -1921,7 +2067,8 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
     def total_timeline_duration(self):
         v1 = sum(c.effective_duration for c in self.clips)
         v2 = max((p.start_time + p.duration for p in self.pip_overlays), default=0.0)
-        return max(v1, v2, 0.0)
+        t1 = max((s.start_time + s.duration for s in self.subtitle_segments), default=0.0)
+        return max(v1, v2, t1, 0.0)
 
     def active_clip(self):
         if 0 <= self.selected_idx < len(self.clips):
@@ -1931,6 +2078,11 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
     def active_pip(self):
         if 0 <= self.selected_pip_idx < len(self.pip_overlays):
             return self.pip_overlays[self.selected_pip_idx]
+        return None
+
+    def active_t1_sub(self):
+        if 0 <= self.selected_t1_idx < len(self.subtitle_segments):
+            return self.subtitle_segments[self.selected_t1_idx]
         return None
 
     def _clip_start_time(self, idx):
@@ -2019,17 +2171,32 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.timeline.canvas.selected_v1 = self.selected_idx
         self.timeline.set_playhead(self._global_time)
 
+    def select_t1_subtitle(self, t1_idx):
+        if not (0 <= t1_idx < len(self.subtitle_segments)):
+            self.selected_t1_idx = -1
+        else:
+            self.selected_t1_idx = t1_idx
+            self.selected_pip_idx = -1
+            self.tabs.setCurrentIndex(2)
+            seg = self.subtitle_segments[t1_idx]
+            if not (seg.start_time <= self._global_time <= seg.start_time + seg.duration):
+                self._global_time = seg.start_time + 0.05
+        self._sync_all_views()
+
     def _sync_all_views(self):
         self.timeline.canvas.clips = self.clips
         self.timeline.canvas.pip_overlays = self.pip_overlays
+        self.timeline.canvas.subtitle_segments = self.subtitle_segments
         self.timeline.canvas.selected_v1 = self.selected_idx
         self.timeline.canvas.selected_v2 = self.selected_pip_idx
+        self.timeline.canvas.selected_t1 = self.selected_t1_idx
         self.timeline.set_playhead(self._global_time)
         self.timeline.refresh()
 
         tot = self.total_timeline_duration()
         pip_tag = f" · {len(self.pip_overlays)} V2" if self.pip_overlays else ""
-        self.lbl_total_dur.setText(f"{len(self.clips)} V1{pip_tag} · {tot:.1f}s")
+        t1_tag = f" · {len(self.subtitle_segments)} T1" if self.subtitle_segments else ""
+        self.lbl_total_dur.setText(f"{len(self.clips)} V1{pip_tag}{t1_tag} · {tot:.1f}s")
 
         self._populate_inspector()
         self._sync_time_widgets()
@@ -2097,9 +2264,14 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
                 p_img = self._get_pip_preview_image(pip)
                 active_pips.append((p_img, pip, idx == self.selected_pip_idx))
 
+        active_t1 = [
+            s for s in self.subtitle_segments
+            if s.start_time <= self._global_time + 1e-3 <= s.start_time + s.duration + 1e-3
+        ]
+
         self.monitor.set_monitor_state(
             graded, raw_qimg=raw_oriented, clip=clip, clip_progress=prog,
-            pip_renders=active_pips, global_time=self._global_time,
+            pip_renders=active_pips, global_time=self._global_time, t1_subs=active_t1,
         )
 
     # ---------------- Populate & Sync 4-Tab Inspector ----------------
@@ -2164,14 +2336,40 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
                 self._sync_video_hsl_sliders(clip)
                 self._update_color_value_labels(clip)
 
-                # Tab 3: Titles
-                self.edit_sub.setText(clip.subtitle)
-                self.spin_sub_size.setValue(clip.sub_size)
-                self.spin_sub_stroke.setValue(clip.sub_stroke)
-                p_idx = self.cmb_sub_pos.findData(clip.sub_pos)
-                self.cmb_sub_pos.setCurrentIndex(max(0, p_idx))
-                self.chk_sub_box.setChecked(clip.sub_box)
-                self._highlight_sub_color_swatch(clip.sub_color)
+                # Sync Video .cube 3D LUT controls
+                eg = getattr(clip, "extra_grade", {}) or {}
+                lpath = eg.get("cube_lut_path", "")
+                lstr = int(eg.get("cube_lut_strength", 100))
+                self.sld_vid_lut_str.setValue(lstr)
+                self.val_vid_lut_str.setText(f"{lstr}%")
+                if lpath and os.path.exists(lpath):
+                    self.lbl_vid_lut_name.setText(f"LUT: {os.path.basename(lpath)}")
+                else:
+                    self.lbl_vid_lut_name.setText(STRINGS[self.lang]["vid_lut_none"])
+
+                # Tab 3: Titles (T1 Independent Subtitle if selected, else Clip subtitle)
+                t1_seg = self.active_t1_sub()
+                self.spin_t1_start.setEnabled(t1_seg is not None)
+                self.spin_t1_dur.setEnabled(t1_seg is not None)
+                self.btn_t1_del.setEnabled(t1_seg is not None)
+                if t1_seg is not None:
+                    self.spin_t1_start.setValue(t1_seg.start_time)
+                    self.spin_t1_dur.setValue(t1_seg.duration)
+                    self.edit_sub.setText(t1_seg.text)
+                    self.spin_sub_size.setValue(t1_seg.sub_size)
+                    self.spin_sub_stroke.setValue(t1_seg.sub_stroke)
+                    p_idx = self.cmb_sub_pos.findData(t1_seg.sub_pos)
+                    self.cmb_sub_pos.setCurrentIndex(max(0, p_idx))
+                    self.chk_sub_box.setChecked(t1_seg.sub_box)
+                    self._highlight_sub_color_swatch(t1_seg.sub_color)
+                else:
+                    self.edit_sub.setText(clip.subtitle)
+                    self.spin_sub_size.setValue(clip.sub_size)
+                    self.spin_sub_stroke.setValue(clip.sub_stroke)
+                    p_idx = self.cmb_sub_pos.findData(clip.sub_pos)
+                    self.cmb_sub_pos.setCurrentIndex(max(0, p_idx))
+                    self.chk_sub_box.setChecked(clip.sub_box)
+                    self._highlight_sub_color_swatch(clip.sub_color)
 
                 # Tab 4: Audio
                 self.sld_clip_vol.setValue(int(round(clip.volume * 100)))
@@ -2191,6 +2389,16 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
                 self.cmb_pip_key.setCurrentIndex(max(0, pk_idx))
                 pa_idx = self.cmb_pip_anim.findData(getattr(pip, "keyframe_anim", "none"))
                 self.cmb_pip_anim.setCurrentIndex(max(0, pa_idx))
+                is_custom_kf = (getattr(pip, "keyframe_anim", "none") == "custom")
+                self.pip_custom_kf_box.setVisible(is_custom_kf)
+                self.sp_kf_sx.setValue(float(getattr(pip, "kf_start_x", 0.20)))
+                self.sp_kf_sy.setValue(float(getattr(pip, "kf_start_y", 0.58)))
+                self.sp_kf_ss.setValue(float(getattr(pip, "kf_start_scale", 0.85)))
+                self.sp_kf_so.setValue(float(getattr(pip, "kf_start_opacity", 1.0)))
+                self.sp_kf_ex.setValue(float(getattr(pip, "kf_end_x", 0.76)))
+                self.sp_kf_ey.setValue(float(getattr(pip, "kf_end_y", 0.44)))
+                self.sp_kf_es.setValue(float(getattr(pip, "kf_end_scale", 1.15)))
+                self.sp_kf_eo.setValue(float(getattr(pip, "kf_end_opacity", 1.0)))
         finally:
             self._updating_inspector = False
 
@@ -2300,8 +2508,179 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         pip.scale_pct = self.spin_pip_scale.value()
         pip.chroma_key = self.cmb_pip_key.currentData() or "none"
         pip.keyframe_anim = self.cmb_pip_anim.currentData() or "none"
+        self.pip_custom_kf_box.setVisible(pip.keyframe_anim == "custom")
+        pip.kf_start_x = float(self.sp_kf_sx.value())
+        pip.kf_start_y = float(self.sp_kf_sy.value())
+        pip.kf_start_scale = float(self.sp_kf_ss.value())
+        pip.kf_start_opacity = float(self.sp_kf_so.value())
+        pip.kf_end_x = float(self.sp_kf_ex.value())
+        pip.kf_end_y = float(self.sp_kf_ey.value())
+        pip.kf_end_scale = float(self.sp_kf_es.value())
+        pip.kf_end_opacity = float(self.sp_kf_eo.value())
         self.timeline.refresh()
         self._refresh_monitor_frame(force_extract=False)
+
+    def _on_v1_clip_trimmed_on_timeline(self, clip_idx, new_in, new_out, is_final):
+        if not (0 <= clip_idx < len(self.clips)):
+            return
+        if not self._v1_trim_undo_pushed:
+            self._push_undo_snapshot()
+            self._v1_trim_undo_pushed = True
+        c = self.clips[clip_idx]
+        if c.is_image:
+            c.trim_in = 0.0
+            c.trim_out = max(0.3, float(new_out))
+            c.source_duration = c.trim_out
+        else:
+            c.trim_in = max(0.0, float(new_in))
+            c.trim_out = max(c.trim_in + 0.15, min(c.source_duration, float(new_out)))
+        if is_final:
+            self._v1_trim_undo_pushed = False
+        self._sync_all_views()
+
+    def _on_v1_clip_reordered_on_timeline(self, old_idx, new_idx):
+        if not (0 <= old_idx < len(self.clips) and 0 <= new_idx < len(self.clips)) or old_idx == new_idx:
+            return
+        self._push_undo_snapshot()
+        c = self.clips.pop(old_idx)
+        self.clips.insert(new_idx, c)
+        self.select_clip(new_idx)
+
+    def _on_pip_resized_on_timeline(self, pip_idx, new_start, new_dur, is_final):
+        if 0 <= pip_idx < len(self.pip_overlays):
+            p = self.pip_overlays[pip_idx]
+            p.start_time = max(0.0, float(new_start))
+            p.duration = max(0.3, float(new_dur))
+            self.selected_pip_idx = pip_idx
+            self._populate_inspector()
+            self._sync_time_widgets()
+            self._refresh_monitor_frame(force_extract=False)
+
+    def add_t1_subtitle_at_playhead(self, text=None, start_time=None, duration=2.2):
+        self._push_undo_snapshot()
+        st = round(self._global_time if start_time is None else float(start_time), 2)
+        default_txt = ("新字幕台词" if self.lang == "zh" else "New Subtitle") if text is None else text
+        seg = SubtitleSegmentItem(text=default_txt, start_time=st, duration=float(duration))
+        self.subtitle_segments.append(seg)
+        self.select_t1_subtitle(len(self.subtitle_segments) - 1)
+        return seg
+
+    def delete_selected_t1_subtitle(self):
+        if 0 <= self.selected_t1_idx < len(self.subtitle_segments):
+            self._push_undo_snapshot()
+            self.subtitle_segments.pop(self.selected_t1_idx)
+            self.selected_t1_idx = min(self.selected_t1_idx, len(self.subtitle_segments) - 1) if self.subtitle_segments else -1
+            self._sync_all_views()
+
+    def _on_t1_sub_changed_on_timeline(self, t1_idx, new_start, new_dur, is_final):
+        if not (0 <= t1_idx < len(self.subtitle_segments)):
+            return
+        if not self._t1_drag_undo_pushed:
+            self._push_undo_snapshot()
+            self._t1_drag_undo_pushed = True
+        seg = self.subtitle_segments[t1_idx]
+        seg.start_time = max(0.0, float(new_start))
+        seg.duration = max(0.25, float(new_dur))
+        if is_final:
+            self._t1_drag_undo_pushed = False
+        self.selected_t1_idx = t1_idx
+        self._populate_inspector()
+        self._refresh_monitor_frame(force_extract=False)
+
+    def _on_t1_time_spin_changed(self, *_):
+        if self._updating_inspector:
+            return
+        seg = self.active_t1_sub()
+        if seg is None:
+            return
+        seg.start_time = float(self.spin_t1_start.value())
+        seg.duration = max(0.25, float(self.spin_t1_dur.value()))
+        self.timeline.refresh()
+        self._refresh_monitor_frame(force_extract=False)
+
+    def refresh_shared_retouch_presets(self):
+        s = STRINGS[self.lang]
+        self._shared_retouch_presets_cache = load_user_retouch_presets()
+        self.cmb_shared_preset.blockSignals(True)
+        self.cmb_shared_preset.clear()
+        self.cmb_shared_preset.addItem(s["vid_shared_preset_ph"], "")
+        for item in self._shared_retouch_presets_cache:
+            self.cmb_shared_preset.addItem(f"★ {item.get('name', 'Preset')}", item.get("id", ""))
+        self.cmb_shared_preset.blockSignals(False)
+
+    def _on_shared_retouch_preset_selected(self, idx):
+        pid = self.cmb_shared_preset.itemData(idx)
+        clip = self.active_clip()
+        if not pid or clip is None:
+            return
+        for item in self._shared_retouch_presets_cache:
+            if item.get("id") == pid:
+                self._push_undo_snapshot()
+                rp = RetouchParams()
+                rp.load_from_dict(item.get("params", {}))
+                clip.apply_from_retouch_params(rp)
+                self._populate_inspector()
+                self.timeline.canvas.update()
+                self._refresh_monitor_frame(force_extract=False)
+                break
+
+    def load_video_cube_lut_path(self, path):
+        clip = self.active_clip()
+        if clip is None or not path or not os.path.exists(path):
+            return False
+        entry = load_cube_lut_file(path)
+        if entry is None:
+            return False
+        self._push_undo_snapshot()
+        eg = dict(getattr(clip, "extra_grade", {}) or {})
+        eg["cube_lut_path"] = os.path.abspath(path)
+        eg["cube_lut_strength"] = int(self.sld_vid_lut_str.value())
+        clip.extra_grade = eg
+        self._populate_inspector()
+        self.timeline.canvas.update()
+        self._refresh_monitor_frame(force_extract=False)
+        self.toastRequested.emit(f"{STRINGS[self.lang]['toast_lut_loaded']}{entry[0]} ({entry[1]}³)")
+        return True
+
+    def import_video_cube_lut_dialog(self):
+        s = STRINGS[self.lang]
+        if self.active_clip() is None:
+            return
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, s["vid_lut_load"], os.path.expanduser("~"), "3D CUBE LUT (*.cube)"
+        )
+        if path and os.path.exists(path):
+            try:
+                self.load_video_cube_lut_path(path)
+            except Exception as exc:
+                self.toastRequested.emit(str(exc))
+
+    def clear_video_cube_lut(self):
+        clip = self.active_clip()
+        if clip is None:
+            return
+        eg = dict(getattr(clip, "extra_grade", {}) or {})
+        if not eg.get("cube_lut_path"):
+            return
+        self._push_undo_snapshot()
+        eg.pop("cube_lut_path", None)
+        clip.extra_grade = eg
+        self._populate_inspector()
+        self.timeline.canvas.update()
+        self._refresh_monitor_frame(force_extract=False)
+
+    def _on_video_lut_strength_changed(self, val):
+        if self._updating_inspector:
+            return
+        clip = self.active_clip()
+        self.val_vid_lut_str.setText(f"{int(val)}%")
+        if clip is None:
+            return
+        eg = dict(getattr(clip, "extra_grade", {}) or {})
+        if eg.get("cube_lut_path"):
+            eg["cube_lut_strength"] = int(val)
+            clip.extra_grade = eg
+            self._refresh_monitor_frame(force_extract=False)
 
     def _on_pip_dragged_on_timeline(self, pip_idx, new_start):
         if 0 <= pip_idx < len(self.pip_overlays):
@@ -2369,6 +2748,16 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
     def _on_subtitle_tab_changed(self, *_):
         if self._updating_inspector:
             return
+        t1 = self.active_t1_sub()
+        if t1 is not None:
+            t1.text = self.edit_sub.text()
+            t1.sub_size = self.spin_sub_size.value()
+            t1.sub_stroke = self.spin_sub_stroke.value()
+            t1.sub_pos = self.cmb_sub_pos.currentData() or "bottom"
+            t1.sub_box = self.chk_sub_box.isChecked()
+            self.timeline.canvas.update()
+            self._refresh_monitor_frame(force_extract=False)
+            return
         clip = self.active_clip()
         if clip is None:
             return
@@ -2381,6 +2770,12 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self._refresh_monitor_frame(force_extract=False)
 
     def _pick_subtitle_color(self, hex_color):
+        t1 = self.active_t1_sub()
+        if t1 is not None:
+            t1.sub_color = hex_color
+            self._highlight_sub_color_swatch(hex_color)
+            self._refresh_monitor_frame(force_extract=False)
+            return
         clip = self.active_clip()
         if clip is None:
             return
@@ -2399,7 +2794,33 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.val_clip_vol.setText(f"{self.sld_clip_vol.value()}%")
         self.timeline.canvas.update()
 
-    # ---------------- Playback, Split, Trim & Track Editing ----------------
+    # ---------------- Playback (with Synchronized Real-Time Audio), Split, Trim & Track Editing ----------------
+
+    def _audio_mix_signature(self):
+        return (
+            tuple(
+                (c.source_path, round(c.trim_in, 2), round(c.trim_out, 2), round(c.speed, 2), c.reverse, c.has_audio, c.muted, round(c.volume, 2))
+                for c in self.clips
+            ),
+            self.bgm_path or "",
+            self.slider_bgm_vol.value(),
+        )
+
+    def prepare_sync_audio_preview(self):
+        sig = self._audio_mix_signature()
+        if sig == self._audio_cache_sig and self._audio_cache_wav and os.path.exists(self._audio_cache_wav):
+            return self._audio_cache_wav
+        old_wav = self._audio_cache_wav
+        self._audio_player.close()
+        if old_wav and os.path.exists(old_wav):
+            try:
+                os.remove(old_wav)
+            except OSError:
+                pass
+        wav = self.engine.build_preview_audio_wav(self.clips, self.bgm_path, self.slider_bgm_vol.value() / 100.0)
+        self._audio_cache_sig = sig
+        self._audio_cache_wav = wav
+        return wav
 
     def toggle_play(self):
         if not self.clips and not self.pip_overlays:
@@ -2412,22 +2833,34 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         if self._playing:
             if self._global_time >= self.total_timeline_duration() - 0.05:
                 self._global_time = 0.0
+            wav = self.prepare_sync_audio_preview()
+            if wav and self._audio_player.load(wav):
+                self._audio_player.play_from(self._global_time)
+            self._play_wall_start = time.perf_counter()
+            self._play_timeline_start = self._global_time
             self._play_timer.start()
         else:
             self._play_timer.stop()
+            self._audio_player.stop()
 
     def stop_playback_if_running(self):
         if self._playing:
             self._playing = False
             self._play_timer.stop()
+            self._audio_player.stop()
             self.btn_play.setText(STRINGS[self.lang]["vid_play"])
+
+    def hideEvent(self, event):
+        self.stop_playback_if_running()
+        super().hideEvent(event)
 
     def _on_play_tick(self):
         tot = self.total_timeline_duration()
         if tot <= 0.05:
             self.stop_playback_if_running()
             return
-        self._global_time += 0.065
+        elapsed = time.perf_counter() - self._play_wall_start
+        self._global_time = self._play_timeline_start + max(0.0, elapsed)
         if self._global_time >= tot:
             self._global_time = 0.0
             self.stop_playback_if_running()
@@ -2531,8 +2964,10 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.stop_playback_if_running()
         self.clips.clear()
         self.pip_overlays.clear()
+        self.subtitle_segments.clear()
         self.selected_idx = -1
         self.selected_pip_idx = -1
+        self.selected_t1_idx = -1
         self._global_time = 0.0
         self._sync_all_views()
 
@@ -2573,6 +3008,7 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             "audio_loudnorm": self.chk_loudnorm.isChecked(),
             "clips": [c.to_dict() for c in self.clips],
             "pip_overlays": [p.to_dict() for p in self.pip_overlays],
+            "subtitle_segments": [s.to_dict() for s in self.subtitle_segments],
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
@@ -2599,8 +3035,10 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
 
         self.clips = loaded_clips
         self.pip_overlays = loaded_pips
+        self.subtitle_segments = [SubtitleSegmentItem(**sd) for sd in data.get("subtitle_segments", [])]
         self.selected_idx = 0 if self.clips else -1
         self.selected_pip_idx = -1
+        self.selected_t1_idx = -1
         self._global_time = 0.0
         self._raw_frame_key = None
         self.slider_bgm_vol.setValue(int(data.get("bgm_volume", 80)))
@@ -2778,6 +3216,7 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             self.bgm_path, vol,
             self.chk_denoise.isChecked(),
             self.chk_loudnorm.isChecked(),
+            subtitle_segments=self.subtitle_segments,
             parent=self,
         )
         th.progressChanged.connect(self.prog_bar.setValue)
@@ -2858,6 +3297,7 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.monitor.after_label = s["ret_after_lbl"]
 
         self.btn_play.setText(s["vid_pause"] if self._playing else s["vid_play"])
+        self.btn_play.setToolTip(s["vid_audio_sync_tip"])
         self.btn_set_in.setText(s["vid_set_in"])
         self.btn_set_out.setText(s["vid_set_out"])
         self.btn_split.setText(s["vid_split"])
@@ -2865,7 +3305,7 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.btn_frame_to_draw.setToolTip(s["vid_frame_to_draw_tip"])
 
         self.lbl_tl_hdr.setText(s["vid_timeline_hdr"])
-        self.timeline.set_track_labels(s["vid_track_v2"], s["vid_track_v1"], s["vid_track_a1"])
+        self.timeline.set_track_labels(s["vid_track_v2"], s["vid_track_v1"], s["vid_track_a1"], t1_txt=s["vid_track_t1"])
         self.btn_vid_undo.setText(s["vid_undo"])
         self.btn_vid_redo.setText(s["vid_redo"])
         self.btn_move_l.setText(s["vid_move_left"])
@@ -2954,10 +3394,16 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.lbl_pip_scale.setText(s["vid_pip_scale"])
         self.lbl_pip_key.setText(s["vid_pip_key"])
         self.lbl_pip_anim.setText(s["vid_pip_anim"])
+        self.lbl_kf_start.setText(s["vid_kf_start"])
+        self.lbl_kf_end.setText(s["vid_kf_end"])
         self.btn_pip_del.setText(s["vid_pip_del"])
 
         # Tab 2: Retouch & Color
         self.lbl_lut_hdr.setText(s["vid_lut_hdr"])
+        self.lbl_shared_hdr.setText(s["vid_shared_hdr"])
+        self.btn_vid_lut_load.setText(s["vid_lut_load"])
+        self.lbl_vid_lut_str.setText(s["ret_lut_str"])
+        self.refresh_shared_retouch_presets()
         for pid, zh_t, en_t in FILTER_PRESETS:
             if pid in self._preset_btns:
                 self._preset_btns[pid].setText(zh_t if is_zh else en_t)
@@ -2990,6 +3436,11 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.btn_grade_all.setText(s["vid_grade_all"])
 
         # Tab 3: Titles & SRT
+        self.lbl_t1_hdr.setText(s["vid_t1_hdr"])
+        self.btn_t1_add.setText(s["vid_t1_add"])
+        self.btn_t1_del.setText(s["vid_t1_del"])
+        self.lbl_t1_start.setText(s["vid_t1_start"])
+        self.lbl_t1_dur.setText(s["vid_t1_dur"])
         self.lbl_sub.setText(s["vid_subtitle"])
         self.edit_sub.setPlaceholderText(s["vid_sub_ph"])
         self.lbl_sub_size.setText(s["vid_sub_size"])

@@ -9,6 +9,7 @@ from .color_wheel import MRColorPanel
 from .engine import MRDocument
 from .i18n import APP_STYLESHEET, STRINGS
 from .ui_panels import (
+    MRDrawBottomBar,
     MRLayerControl,
     MRMinimalSplash,
     MRNewCanvasDialog,
@@ -159,7 +160,9 @@ class MRMainWindow(QtWidgets.QMainWindow):
         center_lay.setContentsMargins(0, 0, 0, 0)
         center_lay.setSpacing(0)
         self.canvas = MRCanvasView(center_wrap)
+        self.draw_bottom_bar = MRDrawBottomBar(center_wrap)
         center_lay.addWidget(self.canvas, 1)
+        center_lay.addWidget(self.draw_bottom_bar)
         work_row.addWidget(center_wrap, 1)
 
         right_col = QtWidgets.QWidget(draw_page)
@@ -295,6 +298,17 @@ class MRMainWindow(QtWidgets.QMainWindow):
         self.canvas.colorSampled.connect(self._on_canvas_color_sampled)
         self.canvas.strokeFinished.connect(self._on_stroke_finished)
         self.canvas.speechBubbleRequested.connect(self.open_speech_bubble_at)
+        self.canvas.rotationChanged.connect(self.draw_bottom_bar.set_rotation_silent)
+        self.canvas.zoomChanged.connect(self.draw_bottom_bar.set_zoom_silent)
+        self.canvas.selectionChanged.connect(self.draw_bottom_bar.set_selection_active)
+
+        self.draw_bottom_bar.rotationChanged.connect(self.canvas.set_rotation)
+        self.draw_bottom_bar.stepRotationRequested.connect(self.canvas.step_rotation)
+        self.draw_bottom_bar.resetRotationRequested.connect(self.canvas.reset_rotation)
+        self.draw_bottom_bar.symmetryModeChanged.connect(self.canvas.set_symmetry_mode)
+        self.draw_bottom_bar.invertSelectionClicked.connect(self._invert_draw_selection)
+        self.draw_bottom_bar.deleteSelectionClicked.connect(self._delete_draw_selection)
+        self.draw_bottom_bar.clearSelectionClicked.connect(self.canvas.clear_selection)
 
         self.retouch_studio.requestImportDrawingCanvas.connect(self.send_canvas_to_retouch)
         self.retouch_studio.requestImportActiveLayer.connect(self.send_active_layer_to_retouch)
@@ -343,6 +357,9 @@ class MRMainWindow(QtWidgets.QMainWindow):
             ("G", lambda: self.select_tool("tone")),
             ("T", lambda: self.select_tool("bubble")),
             ("P", lambda: self.select_tool("picker")),
+            ("L", lambda: self.select_tool("select")),
+            ("Ctrl+D", self.canvas.clear_selection),
+            ("Ctrl+Shift+I", self._invert_draw_selection),
             ("Ctrl+T", lambda: self.select_tool("transform")),
             ("D", self.reset_ink_colors),
             ("X", self.swap_colors),
@@ -707,6 +724,7 @@ class MRMainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(s["app_title"])
         self.top_bar.retranslate(lang)
         self.tool_rail.retranslate(lang)
+        self.draw_bottom_bar.retranslate(lang)
         self.color_panel.hdr_lbl.setText(s["panel_color"])
         self.layer_control.retranslate(lang)
         self.retouch_studio.retranslate(lang)
@@ -724,16 +742,30 @@ class MRMainWindow(QtWidgets.QMainWindow):
 
         if tool_id == "fill":
             lasso = (not self.canvas.lasso_fill_mode) if prev == "fill" else False
-            self.canvas.set_tool("fill", lasso_fill=lasso)
-            self.tool_rail.set_active_tool("fill", lasso_fill=lasso)
+            self.canvas.set_tool("fill", lasso_fill=lasso, select_lasso=self.canvas.select_lasso_mode)
+            self.tool_rail.set_active_tool("fill", lasso_fill=lasso, select_lasso=self.canvas.select_lasso_mode)
             return
 
-        self.canvas.set_tool(tool_id, lasso_fill=False)
-        self.tool_rail.set_active_tool(tool_id, lasso_fill=False)
+        if tool_id == "select":
+            sel_lasso = (not self.canvas.select_lasso_mode) if prev == "select" else False
+            self.canvas.set_tool("select", lasso_fill=False, select_lasso=sel_lasso)
+            self.tool_rail.set_active_tool("select", lasso_fill=False, select_lasso=sel_lasso)
+            return
+
+        self.canvas.set_tool(tool_id, lasso_fill=False, select_lasso=self.canvas.select_lasso_mode)
+        self.tool_rail.set_active_tool(tool_id, lasso_fill=False, select_lasso=self.canvas.select_lasso_mode)
         if tool_id in self.tool_sizes:
             sz = self.tool_sizes[tool_id]
             self.canvas.brush_size = float(sz)
             self.top_bar.set_brush_values_silent(sz, self.canvas.brush_opacity * 100.0)
+
+    def _invert_draw_selection(self):
+        if self.canvas.invert_selection():
+            self.show_toast(STRINGS[self.lang]["toast_sel_inverted"])
+
+    def _delete_draw_selection(self):
+        if self.canvas.delete_selection_pixels():
+            self.show_toast(STRINGS[self.lang]["toast_sel_cleared"])
 
     def set_brush_size(self, px):
         self.canvas.brush_size = float(px)
@@ -1997,6 +2029,101 @@ def _run_automated_verify(win, splash, verify_dir):
         rs._set_mask_brush_paint_mode(None)
         rs.chk_mask_show.setChecked(False)
 
+        # ---- Suite B4: 4 New Retouch Pro Features (5: Multi-Mask Layers, 6: Straighten/Persp, 7: Magic Erase, 8: Framed Export) ----
+        from .retouch_engine import export_qimage_with_options
+
+        # (5) Multi-Mask Layers: Stack Mask 1 (Brush Mask right half +0.9 EV) + Mask 2 (Luma Highlights -1.2 EV)
+        rs.load_external_image(scene, "MultiMask_V6_Verify")
+        rs.tabs.setCurrentIndex(rs.MASK_TAB_INDEX)
+        rs.add_local_mask_layer_clicked(5)
+        rs.chk_mask_show.setChecked(False)
+        rs.session.paint_brush_mask_segment(
+            QtCore.QPointF(480, 390), QtCore.QPointF(480, 390), radius=140.0, erase=False, feather=0.45
+        )
+        rs._mask_sliders["mask_exp"][1].setValue(90)
+        rs.add_local_mask_layer_clicked(3)
+        rs._apply_luma_mask_preset(86, 100)
+        rs._mask_sliders["mask_feather"][1].setValue(10)
+        rs._mask_sliders["mask_exp"][1].setValue(-120)
+        rs.session.develop(fast_preview=False)
+        base_sph_l = QtGui.QColor.fromRgba(rs.session.base_image.pixel(480, 390)).lightness()
+        base_cld_l = QtGui.QColor.fromRgba(rs.session.base_image.pixel(760, 100)).lightness()
+        both_sph_l = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(480, 390)).lightness()
+        both_cld_l = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(760, 100)).lightness()
+        # Disable Layer 2 and confirm cloud recovers while Layer 1 sphere stays lifted!
+        rs.toggle_active_mask_layer_enabled()
+        off2_sph_l = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(480, 390)).lightness()
+        off2_cld_l = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(760, 100)).lightness()
+        multi_mask_ok = bool(
+            len(rs.session.params.mask_layers) == 2
+            and both_sph_l > base_sph_l + 20
+            and both_cld_l < base_cld_l - 30
+            and off2_sph_l > base_sph_l + 20
+            and abs(off2_cld_l - base_cld_l) <= 4
+        )
+        rs.toggle_active_mask_layer_enabled()  # re-enable for screenshot
+
+        # (6) Free-Angle Straighten (-45..+45 deg) + H/V Perspective with Auto-Crop (zero black corners)
+        rs.select_retouch_tool("crop")
+        rs.sld_geom_ang.setValue(85)   # +8.5 deg
+        rs.sld_geom_ph.setValue(12)
+        rs.sld_geom_pv.setValue(-10)
+        rs.session.develop(fast_preview=False)
+        c_tl = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(4, 4))
+        c_br = QtGui.QColor.fromRgba(rs.session.developed_image.pixel(955, 715))
+        straighten_persp_ok = bool(
+            (c_tl.blue() > 80)  # Blue sky auto-cropped cleanly with zero black border
+            and not (c_br.red() == 14 and c_br.green() == 17 and c_br.blue() == 23)
+        )
+        win.toast_lbl.hide()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(55)
+        ret_v6_zh_png = os.path.join(verify_dir, "mr_retouch_v6_zh.png")
+        win.grab().save(ret_v6_zh_png)
+        rs._reset_geometry()
+        rs.select_retouch_tool("heal")
+
+        # (7) Magic Object Removal Inpainting: remove red wire bar from uniform blue sky
+        inp_img = QtGui.QImage(400, 300, QtGui.QImage.Format_ARGB32)
+        inp_img.fill(QtGui.QColor(60, 140, 220))
+        p_in = QtGui.QPainter(inp_img)
+        p_in.fillRect(140, 138, 120, 16, QtGui.QColor(250, 20, 20))
+        p_in.end()
+        rs.load_external_image(inp_img, "Inpaint_V6_Verify")
+        inp_mask = QtGui.QImage(400, 300, QtGui.QImage.Format_ARGB32_Premultiplied)
+        inp_mask.fill(QtGui.QColor(0, 0, 0, 255))
+        pm_in = QtGui.QPainter(inp_mask)
+        pm_in.fillRect(134, 132, 132, 28, QtGui.QColor(255, 255, 255))
+        pm_in.end()
+        inp_ran = rs.session.apply_object_removal(inp_mask, iterations=18)
+        repaired_px = QtGui.QColor.fromRgba(rs.session.base_image.pixel(200, 146))
+        magic_inpaint_ok = bool(inp_ran and repaired_px.blue() > 185 and repaired_px.red() < 95)
+
+        # (8) Framed & Watermarked Social Export (Leica White Frame + Artist Watermark + 800px long edge)
+        framed_jpg = os.path.join(verify_dir, "mr_framed_export_test.jpg")
+        extra_tmp.append(framed_jpg)
+        fr_ok = export_qimage_with_options(
+            scene,
+            framed_jpg,
+            quality=92,
+            max_edge=800,
+            upscale_2x=False,
+            frame_style="leica",
+            frame_caption="MR V6 TEST",
+            watermark_text="© MR Studio",
+            watermark_pos="br",
+            watermark_opacity=0.75,
+        )
+        fr_q = QtGui.QImage(framed_jpg) if fr_ok else QtGui.QImage()
+        fr_border_px = QtGui.QColor.fromRgba(fr_q.pixel(5, 5)) if not fr_q.isNull() else QtGui.QColor(0, 0, 0)
+        framed_export_ok = bool(
+            fr_ok
+            and not fr_q.isNull()
+            and fr_q.width() > 800
+            and fr_border_px.red() > 240 and fr_border_px.green() > 240 and fr_border_px.blue() > 240
+        )
+
         batch_in = []
         for bi, colr in enumerate(("#D98A6A", "#6A9AD9")):
             bq = QtGui.QImage(320, 240, QtGui.QImage.Format_RGB32)
@@ -2069,7 +2196,68 @@ def _run_automated_verify(win, splash, verify_dir):
         win.grab().save(vid_onion_en_png)
         win.apply_language("zh")
 
-        # Mrv roundtrip of onion cels + keyframe anim
+        # ---- Suite C2: 4 New Video NLE Features (1: Sync Audio WAV, 2: Edge Trim/Reorder/Snap, 3: T1 Subtitles & Custom KF, 4: Shared Retouch Preset & .cube LUT) ----
+        # (1) Synchronized Audio Preview WAV Mix
+        aud_wav = vs.prepare_sync_audio_preview()
+        sync_audio_ok = bool(aud_wav and os.path.exists(aud_wav) and os.path.getsize(aud_wav) > 8000)
+        if aud_wav:
+            extra_tmp.append(aud_wav)
+
+        # (2) Timeline Direct Edge-Trim, V1 Drag-Reorder & Magnetic Snap
+        orig_first_uid = vs.clips[0].uid
+        orig_dur0 = vs.clips[0].effective_duration
+        vs._on_v1_clip_trimmed_on_timeline(0, vs.clips[0].trim_in, max(0.5, vs.clips[0].trim_out - 0.3), True)
+        trim_drag_ok = bool(vs.clips[0].effective_duration < orig_dur0 - 0.1)
+        if len(vs.clips) >= 2:
+            vs._on_v1_clip_reordered_on_timeline(0, 1)
+            reorder_ok = bool(vs.clips[1].uid == orig_first_uid)
+            vs._on_v1_clip_reordered_on_timeline(1, 0)  # restore original order
+        else:
+            reorder_ok = False
+        snapped_t = vs.timeline.canvas._snap_time(vs.clips[0].effective_duration + 0.03)
+        snap_ok = bool(abs(snapped_t - vs.clips[0].effective_duration) < 0.02)
+        vs.timeline.canvas._snap_guide_sec = None
+        timeline_edit_v6_ok = bool(trim_drag_ok and reorder_ok and snap_ok)
+
+        # (3) Independent T1 Subtitle Track + Custom Start->End V2 Keyframes
+        vs.add_t1_subtitle_at_playhead("T1 第一句独立字幕", start_time=0.05, duration=0.95)
+        vs.add_t1_subtitle_at_playhead("T1 第二句动态字幕", start_time=1.15, duration=0.95)
+        if vs.pip_overlays:
+            p_cf = vs.pip_overlays[0]
+            p_cf.keyframe_anim = "custom"
+            p_cf.kf_start_x, p_cf.kf_start_y = 0.22, 0.62
+            p_cf.kf_end_x, p_cf.kf_end_y = 0.78, 0.36
+            p_cf.kf_start_scale, p_cf.kf_end_scale = 0.85, 1.15
+        vs.select_t1_subtitle(0)
+
+        # (4) Shared Retouch User Preset + .cube 3D LUT inside Video Studio
+        vs.select_clip(0)
+        cube_v6_p = os.path.join(verify_dir, "mr_vid_v6_test.cube")
+        extra_tmp.append(cube_v6_p)
+        rp_tmp = rs.session.params.clone()
+        rp_tmp.apply_preset("teal_orange")
+        export_params_as_cube_lut(rp_tmp, cube_v6_p, lut_size=9, title="MR_Vid_LUT")
+        v_lut_ok = vs.load_video_cube_lut_path(cube_v6_p)
+        vid_shared_lut_ok = bool(v_lut_ok and vs.clips[0].extra_grade.get("cube_lut_path") == os.path.abspath(cube_v6_p))
+
+        # Capture Bilingual Screenshots of Upgraded Video NLE (4-Track T1/V2/V1/A1 + Shared LUT + T1 Subtitles)
+        vs.tabs.setCurrentIndex(1)
+        vs._sync_all_views()
+        win.toast_lbl.hide()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(55)
+        vid_v6_zh_png = os.path.join(verify_dir, "mr_video_v6_zh.png")
+        win.grab().save(vid_v6_zh_png)
+        win.apply_language("en")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(55)
+        vid_v6_en_png = os.path.join(verify_dir, "mr_video_v6_en.png")
+        win.grab().save(vid_v6_en_png)
+        win.apply_language("zh")
+
+        # Mrv roundtrip of onion cels + keyframe anim + T1 independent subtitles
         mrv2 = os.path.join(verify_dir, "mr_test_onion.mrv")
         extra_tmp.append(mrv2)
         vs.save_mrv_project(mrv2)
@@ -2077,8 +2265,10 @@ def _run_automated_verify(win, splash, verify_dir):
             mrv_d = json.load(f_m)
         mrv_onion_ok = bool(
             len(mrv_d["clips"][0].get("anim_cel_paths", {})) >= n_draw
-            and mrv_d["pip_overlays"][0].get("keyframe_anim") == "zoom_pop"
+            and mrv_d["pip_overlays"][0].get("keyframe_anim") == "custom"
+            and len(mrv_d.get("subtitle_segments", [])) == 2
         )
+        vs._audio_player.close()
 
         vs.set_monitor_canvas_mode("preview")
         vs.cmb_res.setCurrentIndex(2)
@@ -2103,6 +2293,128 @@ def _run_automated_verify(win, splash, verify_dir):
         keyframe_pip_ok = bool(vs.engine.last_pip_stage_ok)
         pip_err = getattr(vs.engine, "last_pip_stage_error", "") if not keyframe_pip_ok else ""
         win.toast_lbl.hide()
+
+        # ---------------- Verify Drawing Upgrades (1 & 2): Free Rotation, Symmetry Rulers & Local Selection ----------------
+        win.top_bar._switch_mode_ui("draw")
+        win.apply_language("zh")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(30)
+
+        # (1A) Canvas Free Rotation + Exact Invertible Coordinate Mapping
+        win.canvas.set_rotation(25.0)
+        rot_slider_ok = win.draw_bottom_bar.slider_rot.value() == 25
+        probe_pt = QtCore.QPointF(420.0, 680.0)
+        rt_pt = win.canvas.widget_to_doc(win.canvas.doc_to_widget(probe_pt))
+        rot_map_err = abs(rt_pt.x() - probe_pt.x()) + abs(rt_pt.y() - probe_pt.y())
+        win.canvas.step_rotation(-15.0)
+        rot_step_ok = abs(win.canvas.view_angle_deg - 10.0) < 0.1
+        win.canvas.reset_rotation()
+        draw_rotation_ok = bool(rot_slider_ok and rot_map_err < 0.5 and rot_step_ok and abs(win.canvas.view_angle_deg) < 0.05)
+
+        # (1B) Symmetry Rulers: Vertical Mirror + 6-Way Radial Mandala across real brush strokes
+        import math as _math
+        sym_lyr = win.document.add_layer("normal", name="Symmetry_Test")
+        win.select_tool("gpen")
+        win.canvas.stabilizer_level = 0
+        win.set_brush_size(28)
+        win.set_brush_opacity(100)
+        win.set_foreground_color(QtGui.QColor("#D92B4B"))
+
+        win.draw_bottom_bar.btn_sym_vert.click()
+        win.canvas._handle_pointer_press(QtCore.QPointF(320.0, 480.0), 0.9, QtCore.Qt.NoModifier)
+        for yy in range(500, 630, 20):
+            win.canvas._handle_pointer_move(QtCore.QPointF(320.0, float(yy)), 0.9)
+        win.canvas._handle_pointer_release(QtCore.QPointF(320.0, 620.0), 0.9)
+        sym_vert_l = QtGui.qAlpha(sym_lyr.image.pixel(320, 560)) > 150
+        sym_vert_r = QtGui.qAlpha(sym_lyr.image.pixel(win.document.width - 320, 560)) > 150
+
+        win.draw_bottom_bar.btn_sym_rad6.click()
+        win.set_foreground_color(QtGui.QColor("#2F88E8"))
+        cx_d = win.document.width * 0.5
+        cy_d = win.document.height * 0.5
+        win.canvas._handle_pointer_press(QtCore.QPointF(cx_d, cy_d - 280.0), 0.9, QtCore.Qt.NoModifier)
+        for dy in range(265, 205, -15):
+            win.canvas._handle_pointer_move(QtCore.QPointF(cx_d, cy_d - float(dy)), 0.9)
+        win.canvas._handle_pointer_release(QtCore.QPointF(cx_d, cy_d - 210.0), 0.9)
+        rad6_hits = 0
+        for k in range(6):
+            ang = _math.radians(k * 60.0)
+            rx = int(round(cx_d + 245.0 * _math.sin(ang)))
+            ry = int(round(cy_d - 245.0 * _math.cos(ang)))
+            if QtGui.qAlpha(sym_lyr.image.pixel(rx, ry)) > 120:
+                rad6_hits += 1
+        draw_symmetry_ok = bool(sym_vert_l and sym_vert_r and rad6_hits == 6)
+
+        # (2) Local Selection Tool: Rect Clipping, Localized Selection Transform & Invert+Delete
+        win.draw_bottom_bar.btn_sym_off.click()
+        sel_lyr = win.document.add_layer("normal", name="Selection_Test")
+        sel_path = QtGui.QPainterPath()
+        sel_path.addRect(QtCore.QRectF(400.0, 400.0, 300.0, 300.0))
+        win.canvas.set_selection_path(sel_path)
+        sel_ui_enabled = bool(win.draw_bottom_bar.btn_sel_inv.isEnabled() and win.draw_bottom_bar.btn_sel_del.isEnabled())
+
+        win.select_tool("cel")
+        win.set_brush_size(36)
+        win.set_brush_opacity(100)
+        win.set_foreground_color(QtGui.QColor("#2B7DE9"))
+        win.canvas._handle_pointer_press(QtCore.QPointF(220.0, 550.0), 0.95, QtCore.Qt.NoModifier)
+        for xx in range(260, 860, 40):
+            win.canvas._handle_pointer_move(QtCore.QPointF(float(xx), 550.0), 0.95)
+        win.canvas._handle_pointer_release(QtCore.QPointF(850.0, 550.0), 0.95)
+        sel_clip_in = QtGui.qAlpha(sel_lyr.image.pixel(550, 550)) > 160
+        sel_clip_out_l = QtGui.qAlpha(sel_lyr.image.pixel(250, 550)) == 0
+        sel_clip_out_r = QtGui.qAlpha(sel_lyr.image.pixel(800, 550)) == 0
+
+        # Localized Selection Transform: move only pixels inside selection +160px right via real interactive drag
+        win.select_tool("transform")
+        win.canvas._press_transform(QtCore.QPointF(550.0, 550.0))
+        win.canvas._move_transform(QtCore.QPointF(710.0, 550.0))
+        win.canvas.commit_transform()
+        sel_tx_moved = (
+            QtGui.qAlpha(sel_lyr.image.pixel(710, 550)) > 160
+            and QtGui.qAlpha(sel_lyr.image.pixel(430, 550)) == 0
+            and win.canvas.selection_path.boundingRect().left() > 540.0
+        )
+
+        # Invert Selection + Delete Pixels: put a marker outside current selection, invert, delete -> marker gone, inside preserved!
+        qp_out = QtGui.QPainter(sel_lyr.image)
+        qp_out.fillRect(QtCore.QRect(120, 120, 60, 60), QtGui.QColor("#E03050"))
+        qp_out.end()
+        win.canvas.invert_selection()
+        win.canvas.delete_selection_pixels()
+        sel_inv_del_ok = (
+            QtGui.qAlpha(sel_lyr.image.pixel(150, 150)) == 0
+            and QtGui.qAlpha(sel_lyr.image.pixel(710, 550)) > 160
+        )
+        draw_selection_ok = bool(sel_ui_enabled and sel_clip_in and sel_clip_out_l and sel_clip_out_r and sel_tx_moved and sel_inv_del_ok)
+
+        # Capture bilingual UI screenshots showcasing rotated canvas + 6-way radial symmetry + active selection marquee
+        win.canvas.clear_selection()
+        showcase_sel = QtGui.QPainterPath()
+        showcase_sel.addRect(QtCore.QRectF(420.0, 380.0, 660.0, 460.0))
+        win.canvas.set_selection_path(showcase_sel)
+        win.select_tool("select")
+        win.draw_bottom_bar.btn_sym_rad6.click()
+        win.canvas.set_rotation(12.0)
+        win.canvas.fit_to_view()
+        win.toast_lbl.hide()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(40)
+        draw_sym_sel_zh_png = os.path.join(verify_dir, "mr_draw_sym_sel_zh.png")
+        win.grab().save(draw_sym_sel_zh_png)
+
+        win.apply_language("en")
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(40)
+        draw_sym_sel_en_png = os.path.join(verify_dir, "mr_draw_sym_sel_en.png")
+        win.grab().save(draw_sym_sel_en_png)
+
+        win.canvas.reset_rotation()
+        win.draw_bottom_bar.btn_sym_off.click()
+        win.canvas.clear_selection()
 
         # Clean up temporary test media files automatically so zero test media clutter remains!
         rs.session.clear_image()
@@ -2141,7 +2453,7 @@ def _run_automated_verify(win, splash, verify_dir):
         app_root_norm = os.path.normcase(os.path.abspath(win.app_dir))
         py_in_bundle = any("python313.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
         qt_in_bundle = any("qt5core.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
-        dsp_in_bundle = any("mr_retouch_dsp_v5.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
+        dsp_in_bundle = any("mr_retouch_dsp_v6.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
         from .video_engine import FFMPEG_BIN, FFPROBE_BIN
         ffmpeg_in_bundle = (
             os.path.normcase(os.path.abspath(FFMPEG_BIN)).startswith(app_root_norm)
@@ -2167,7 +2479,7 @@ def _run_automated_verify(win, splash, verify_dir):
                     "krita_dlls_loaded": krita_dlls_loaded,
                     "runtime_py_bundled": py_in_bundle,
                     "runtime_qt_bundled": qt_in_bundle,
-                    "runtime_dsp_v5_bundled": dsp_in_bundle,
+                    "runtime_dsp_v6_bundled": dsp_in_bundle,
                     "runtime_ffmpeg_bundled": ffmpeg_in_bundle,
                     "solo_vis": solo_vis,
                     "all_vis": all_vis,
@@ -2222,6 +2534,15 @@ def _run_automated_verify(win, splash, verify_dir):
                     "retouch_100pct_zoom_and_clipping_warn_ok": zoom_and_clip_ok,
                     "retouch_snapshots_and_auto_light_ok": snaps_and_auto_ok,
                     "retouch_2x_hd_upscale_ok": upscale_2x_ok,
+                    "retouch_multi_mask_layers_ok": multi_mask_ok,
+                    "retouch_straighten_perspective_ok": straighten_persp_ok,
+                    "retouch_magic_object_inpaint_ok": magic_inpaint_ok,
+                    "retouch_framed_watermark_export_ok": framed_export_ok,
+                    "video_sync_audio_preview_wav_ok": sync_audio_ok,
+                    "video_timeline_edge_trim_reorder_ok": timeline_edit_v6_ok,
+                    "video_t1_subtitles_and_custom_kf_ok": mrv_onion_ok,
+                    "video_shared_retouch_preset_and_lut_ok": vid_shared_lut_ok,
+                    "v6_screenshots_saved": os.path.exists(ret_v6_zh_png) and os.path.exists(vid_v6_zh_png) and os.path.exists(vid_v6_en_png),
                     "retouch_brushmask_screenshots_saved": os.path.exists(ret_brushmask_zh_png) and os.path.exists(ret_brushmask_en_png),
                     "retouch_grading_screenshots_saved": os.path.exists(ret_grade_zh_png) and os.path.exists(ret_grade_en_png),
                     "retouch_smartmask_screenshot_saved": os.path.exists(ret_smartmask_zh_png),
@@ -2237,6 +2558,10 @@ def _run_automated_verify(win, splash, verify_dir):
                     "manga_ui_en_saved": os.path.exists(manga_en_png),
                     "retouch_cutmask_saved": os.path.exists(ret_cut_zh_png) and os.path.exists(ret_cut_en_png),
                     "video_onion_saved": os.path.exists(vid_onion_zh_png) and os.path.exists(vid_onion_en_png),
+                    "draw_canvas_rotation_ok": draw_rotation_ok,
+                    "draw_symmetry_rulers_ok": draw_symmetry_ok,
+                    "draw_selection_clip_invert_transform_ok": draw_selection_ok,
+                    "draw_sym_sel_screenshots_saved": os.path.exists(draw_sym_sel_zh_png) and os.path.exists(draw_sym_sel_en_png),
                 },
                 f,
                 indent=2,

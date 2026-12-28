@@ -12,18 +12,26 @@ class _TimelineTracksCanvas(QtWidgets.QWidget):
 
     globalTimeScrubbed = QtCore.pyqtSignal(float)
     v1ClipSelected = QtCore.pyqtSignal(int)
+    v1ClipTrimmed = QtCore.pyqtSignal(int, float, float, bool)   # (idx, new_trim_in, new_trim_out, is_final)
+    v1ClipReordered = QtCore.pyqtSignal(int, int)                # (old_idx, new_idx)
     v2PipSelected = QtCore.pyqtSignal(int)
     v2PipDragStarted = QtCore.pyqtSignal()
     v2PipMoved = QtCore.pyqtSignal(int, float)
+    v2PipResized = QtCore.pyqtSignal(int, float, float, bool)    # (idx, new_start, new_dur, is_final)
+    t1SubSelected = QtCore.pyqtSignal(int)
+    t1SubChanged = QtCore.pyqtSignal(int, float, float, bool)    # (idx, new_start, new_dur, is_final)
 
-    RULER_H = 24
-    V2_Y = 26
-    V2_H = 38
-    V1_Y = 68
-    V1_H = 62
-    A1_Y = 134
-    A1_H = 42
-    TOTAL_H = 180
+    RULER_H = 22
+    T1_Y = 24
+    T1_H = 26
+    V2_Y = 53
+    V2_H = 34
+    V1_Y = 90
+    V1_H = 56
+    A1_Y = 149
+    A1_H = 38
+    TOTAL_H = 190
+    EDGE_PX = 8
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -33,8 +41,10 @@ class _TimelineTracksCanvas(QtWidgets.QWidget):
 
         self.clips = []
         self.pip_overlays = []
+        self.subtitle_segments = []
         self.selected_v1 = -1
         self.selected_v2 = -1
+        self.selected_t1 = -1
         self.playhead_sec = 0.0
 
         self.bgm_title = ""
@@ -45,11 +55,46 @@ class _TimelineTracksCanvas(QtWidgets.QWidget):
         self._dragging_pip_idx = -1
         self._pip_drag_offset_sec = 0.0
         self._pip_drag_notified = False
+        self._drag_mode = None  # None, "v1_left", "v1_right", "v1_reorder", "v2_left", "v2_right", "t1_move", "t1_left", "t1_right"
+        self._drag_idx = -1
+        self._drag_origin_x = 0.0
+        self._drag_orig_start = 0.0
+        self._drag_orig_end = 0.0
+        self._drag_orig_dur = 0.0
+        self._drag_moved_far = False
+        self._reorder_insert_idx = -1
+        self._snap_guide_sec = None
 
     def total_duration(self):
         v1_dur = sum(c.effective_duration for c in self.clips)
         v2_dur = max((p.start_time + p.duration for p in self.pip_overlays), default=0.0)
-        return max(v1_dur, v2_dur, 0.0)
+        t1_dur = max((s.start_time + s.duration for s in self.subtitle_segments), default=0.0)
+        return max(v1_dur, v2_dur, t1_dur, 0.0)
+
+    def _snap_time(self, raw_sec, ignore_points=()):
+        """Magnetic snapping within 9px to playhead, 0.0, and V1/V2/T1 boundaries."""
+        tol_sec = 9.0 / max(15.0, self.px_per_sec)
+        cands = [0.0, self.playhead_sec]
+        for _i, t0, t1, _c in self._v1_spans():
+            cands.extend((t0, t1))
+        for p in self.pip_overlays:
+            cands.extend((p.start_time, p.start_time + p.duration))
+        for s in self.subtitle_segments:
+            cands.extend((s.start_time, s.start_time + s.duration))
+        best = None
+        best_d = tol_sec
+        for c in cands:
+            if any(abs(c - ig) < 1e-4 for ig in ignore_points):
+                continue
+            d = abs(raw_sec - c)
+            if d < best_d:
+                best_d = d
+                best = c
+        if best is not None:
+            self._snap_guide_sec = best
+            return round(best, 2)
+        self._snap_guide_sec = None
+        return max(0.0, round(raw_sec, 2))
 
     def sync_content_width(self, viewport_w=600):
         tot = max(6.0, self.total_duration() + 2.5)
@@ -84,17 +129,21 @@ class _TimelineTracksCanvas(QtWidgets.QWidget):
 
         # Track lane backgrounds
         p.fillRect(QtCore.QRect(0, 0, w, self.RULER_H), QtGui.QColor("#171B24"))
+        p.fillRect(QtCore.QRect(0, self.T1_Y, w, self.T1_H), QtGui.QColor("#171923"))
         p.fillRect(QtCore.QRect(0, self.V2_Y, w, self.V2_H), QtGui.QColor("#141822"))
         p.fillRect(QtCore.QRect(0, self.V1_Y, w, self.V1_H), QtGui.QColor("#161B26"))
         p.fillRect(QtCore.QRect(0, self.A1_Y, w, self.A1_H), QtGui.QColor("#121820"))
 
         # Subtle horizontal track dividers
         p.setPen(QtGui.QPen(QtGui.QColor("#202736"), 1))
-        for y in (self.RULER_H, self.V2_Y + self.V2_H + 1, self.V1_Y + self.V1_H + 1):
+        for y in (self.RULER_H, self.T1_Y + self.T1_H + 1, self.V2_Y + self.V2_H + 1, self.V1_Y + self.V1_H + 1):
             p.drawLine(0, y, w, y)
 
         # 1. Timecode Ruler ticks & labels
         self._draw_ruler(p, w)
+
+        # 1.5 T1 Independent Subtitle blocks
+        self._draw_t1_track(p)
 
         # 2. V2 PiP / Sticker Overlay blocks
         self._draw_v2_track(p)
@@ -103,8 +152,25 @@ class _TimelineTracksCanvas(QtWidgets.QWidget):
         spans = self._v1_spans()
         self._draw_v1_track(p, spans)
 
+        # 3.5 Reorder drop insertion bar for V1 clip dragging
+        if self._drag_mode == "v1_reorder" and self._drag_moved_far and self._reorder_insert_idx >= 0:
+            if self._reorder_insert_idx < len(spans):
+                ix = self.sec_to_x(spans[self._reorder_insert_idx][1])
+            elif spans:
+                ix = self.sec_to_x(spans[-1][2])
+            else:
+                ix = 10.0
+            p.setPen(QtGui.QPen(QtGui.QColor("#4CE8FF"), 3.0))
+            p.drawLine(QtCore.QPointF(ix, self.V1_Y), QtCore.QPointF(ix, self.V1_Y + self.V1_H))
+
         # 4. A1 Audio & Waveform lane
         self._draw_a1_track(p, spans)
+
+        # 4.5 Magnetic snap vertical yellow guide line
+        if self._snap_guide_sec is not None:
+            sx = self.sec_to_x(self._snap_guide_sec)
+            p.setPen(QtGui.QPen(QtGui.QColor("#FFD84D"), 1.5, QtCore.Qt.DashLine))
+            p.drawLine(QtCore.QPointF(sx, self.RULER_H), QtCore.QPointF(sx, self.TOTAL_H))
 
         # 5. Playhead red needle + top handle
         px = self.sec_to_x(self.playhead_sec)
@@ -159,6 +225,39 @@ class _TimelineTracksCanvas(QtWidgets.QWidget):
                 p.drawLine(QtCore.QPointF(x, 18), QtCore.QPointF(x, self.RULER_H))
             t += minor_step
             idx += 1
+
+    def _draw_t1_track(self, p):
+        if not self.subtitle_segments:
+            p.setPen(QtGui.QColor("#49443A"))
+            f = QtGui.QFont("Microsoft YaHei UI", 8)
+            p.setFont(f)
+            p.drawText(
+                QtCore.QRectF(14, self.T1_Y, 520, self.T1_H),
+                QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,
+                "T1 独立字幕轨（在右侧【字幕·SRT】页签添加任意时间段字幕，可拖拽移动与拖边调时长）",
+            )
+            return
+
+        f = QtGui.QFont("Microsoft YaHei UI", 8)
+        f.setBold(True)
+        p.setFont(f)
+        for idx, seg in enumerate(self.subtitle_segments):
+            x0 = self.sec_to_x(seg.start_time)
+            bw = max(30.0, seg.duration * self.px_per_sec)
+            rect = QtCore.QRectF(x0, self.T1_Y + 2, bw, self.T1_H - 4)
+            is_sel = (idx == self.selected_t1)
+            p.setPen(QtGui.QPen(QtGui.QColor("#FFD84D" if is_sel else "#8C6B28"), 1.6 if is_sel else 1.0))
+            p.setBrush(QtGui.QColor("#59431A" if is_sel else "#3B2E16"))
+            p.drawRoundedRect(rect, 4.0, 4.0)
+            # Subtle edge resize trim grips
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(QtGui.QColor("#FFD84D" if is_sel else "#9B7B38"))
+            p.drawRoundedRect(QtCore.QRectF(rect.left() + 1, rect.top() + 3, 3.0, rect.height() - 6), 1.5, 1.5)
+            p.drawRoundedRect(QtCore.QRectF(rect.right() - 4, rect.top() + 3, 3.0, rect.height() - 6), 1.5, 1.5)
+
+            lbl = (seg.text or "").replace("\n", " ") or f"T1 #{idx + 1}"
+            p.setPen(QtGui.QColor("#FFF2CC"))
+            p.drawText(rect.adjusted(7, 0, -7, 0), QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, lbl)
 
     def _draw_v2_track(self, p):
         if not self.pip_overlays:
@@ -370,6 +469,11 @@ class _TimelineTracksCanvas(QtWidgets.QWidget):
             return
         pos = event.pos()
         t_sec = min(max(0.0, self.x_to_sec(pos.x())), max(0.0, self.total_duration()))
+        self._drag_mode = None
+        self._drag_idx = -1
+        self._drag_moved_far = False
+        self._reorder_insert_idx = -1
+        self._snap_guide_sec = None
 
         # Top ruler click -> pure scrub
         if pos.y() <= self.RULER_H + 2:
@@ -379,35 +483,79 @@ class _TimelineTracksCanvas(QtWidgets.QWidget):
             self.update()
             return
 
-        # V2 PiP Track click -> select & start drag
+        # T1 Independent Subtitle Track -> select, move, or left/right edge trim
+        if self.T1_Y <= pos.y() <= self.T1_Y + self.T1_H:
+            for idx in range(len(self.subtitle_segments) - 1, -1, -1):
+                seg = self.subtitle_segments[idx]
+                x0 = self.sec_to_x(seg.start_time)
+                x1 = x0 + max(30.0, seg.duration * self.px_per_sec)
+                if x0 - 4 <= pos.x() <= x1 + 4:
+                    self.selected_t1 = idx
+                    self.selected_v2 = -1
+                    self._drag_idx = idx
+                    self._drag_origin_x = pos.x()
+                    self._drag_orig_start = seg.start_time
+                    self._drag_orig_dur = seg.duration
+                    if abs(pos.x() - x0) <= self.EDGE_PX:
+                        self._drag_mode = "t1_left"
+                    elif abs(pos.x() - x1) <= self.EDGE_PX:
+                        self._drag_mode = "t1_right"
+                    else:
+                        self._drag_mode = "t1_move"
+                    self.t1SubSelected.emit(idx)
+                    self.update()
+                    return
+
+        # V2 PiP Track click -> select & start drag OR edge trim
         if self.V2_Y <= pos.y() <= self.V2_Y + self.V2_H:
             for idx in range(len(self.pip_overlays) - 1, -1, -1):
                 pip = self.pip_overlays[idx]
                 x0 = self.sec_to_x(pip.start_time)
                 x1 = x0 + max(36.0, pip.duration * self.px_per_sec)
-                if x0 <= pos.x() <= x1:
+                if x0 - 4 <= pos.x() <= x1 + 4:
                     self.selected_v2 = idx
-                    self._dragging_pip_idx = idx
-                    self._pip_drag_offset_sec = t_sec - pip.start_time
+                    self.selected_t1 = -1
+                    self._drag_idx = idx
+                    self._drag_origin_x = pos.x()
+                    self._drag_orig_start = pip.start_time
+                    self._drag_orig_dur = pip.duration
                     self._pip_drag_notified = False
+                    if abs(pos.x() - x0) <= self.EDGE_PX:
+                        self._drag_mode = "v2_left"
+                    elif abs(pos.x() - x1) <= self.EDGE_PX:
+                        self._drag_mode = "v2_right"
+                    else:
+                        self._dragging_pip_idx = idx
+                        self._pip_drag_offset_sec = t_sec - pip.start_time
                     self.v2PipSelected.emit(idx)
                     self.playhead_sec = t_sec
                     self.globalTimeScrubbed.emit(t_sec)
                     self.update()
                     return
 
-        # V1 Main Video Track click -> select clip & scrub to exact click point!
+        # V1 Main Video Track click -> edge trim (left/right) OR select + drag-to-reorder!
         if self.V1_Y <= pos.y() <= self.V1_Y + self.V1_H:
-            for idx, t0, t1, _clip in self._v1_spans():
+            for idx, t0, t1, clip in self._v1_spans():
                 x0 = self.sec_to_x(t0)
                 x1 = x0 + max(32.0, (t1 - t0) * self.px_per_sec)
-                if x0 <= pos.x() <= x1:
+                if x0 - 4 <= pos.x() <= x1 + 4:
                     self.selected_v2 = -1
+                    self.selected_t1 = -1
                     self.selected_v1 = idx
+                    self._drag_idx = idx
+                    self._drag_origin_x = pos.x()
+                    self._drag_orig_start = clip.trim_in
+                    self._drag_orig_end = clip.trim_out
+                    self._drag_orig_dur = clip.effective_duration
                     self.v1ClipSelected.emit(idx)
-                    self._scrubbing = True
-                    self.playhead_sec = t_sec
-                    self.globalTimeScrubbed.emit(t_sec)
+                    if abs(pos.x() - x0) <= self.EDGE_PX and (x1 - x0) > 22:
+                        self._drag_mode = "v1_left"
+                    elif abs(pos.x() - x1) <= self.EDGE_PX and (x1 - x0) > 22:
+                        self._drag_mode = "v1_right"
+                    else:
+                        self._drag_mode = "v1_reorder"
+                        self.playhead_sec = t_sec
+                        self.globalTimeScrubbed.emit(t_sec)
                     self.update()
                     return
 
@@ -419,40 +567,169 @@ class _TimelineTracksCanvas(QtWidgets.QWidget):
 
     def mouseMoveEvent(self, event):
         pos = event.pos()
-        if self._dragging_pip_idx >= 0 and (event.buttons() & QtCore.Qt.LeftButton):
+        if not (event.buttons() & QtCore.Qt.LeftButton):
+            # Hover edge-trim cursor cue (`↔`) on T1 / V2 / V1 clip edges
+            near_edge = False
+            if self.T1_Y <= pos.y() <= self.T1_Y + self.T1_H:
+                for seg in self.subtitle_segments:
+                    x0 = self.sec_to_x(seg.start_time)
+                    x1 = x0 + max(30.0, seg.duration * self.px_per_sec)
+                    if abs(pos.x() - x0) <= self.EDGE_PX or abs(pos.x() - x1) <= self.EDGE_PX:
+                        near_edge = True
+                        break
+            elif self.V2_Y <= pos.y() <= self.V2_Y + self.V2_H:
+                for pip in self.pip_overlays:
+                    x0 = self.sec_to_x(pip.start_time)
+                    x1 = x0 + max(36.0, pip.duration * self.px_per_sec)
+                    if abs(pos.x() - x0) <= self.EDGE_PX or abs(pos.x() - x1) <= self.EDGE_PX:
+                        near_edge = True
+                        break
+            elif self.V1_Y <= pos.y() <= self.V1_Y + self.V1_H:
+                for _i, t0, t1, _c in self._v1_spans():
+                    x0 = self.sec_to_x(t0)
+                    x1 = x0 + max(32.0, (t1 - t0) * self.px_per_sec)
+                    if abs(pos.x() - x0) <= self.EDGE_PX or abs(pos.x() - x1) <= self.EDGE_PX:
+                        near_edge = True
+                        break
+            self.setCursor(QtCore.Qt.SizeHorCursor if near_edge else QtCore.Qt.ArrowCursor)
+            return
+
+        dx_sec = (pos.x() - self._drag_origin_x) / max(10.0, self.px_per_sec)
+
+        # T1 Subtitle drag / edge-trim
+        if self._drag_mode in ("t1_move", "t1_left", "t1_right") and 0 <= self._drag_idx < len(self.subtitle_segments):
+            if self._drag_mode == "t1_move":
+                ns = self._snap_time(max(0.0, self._drag_orig_start + dx_sec), ignore_points=(self._drag_orig_start,))
+                nd = self._drag_orig_dur
+            elif self._drag_mode == "t1_left":
+                end_t = self._drag_orig_start + self._drag_orig_dur
+                ns = self._snap_time(max(0.0, min(end_t - 0.25, self._drag_orig_start + dx_sec)))
+                nd = max(0.25, end_t - ns)
+            else:
+                ne = self._snap_time(max(self._drag_orig_start + 0.25, self._drag_orig_start + self._drag_orig_dur + dx_sec))
+                ns = self._drag_orig_start
+                nd = max(0.25, ne - ns)
+            self.t1SubChanged.emit(self._drag_idx, ns, nd, False)
+            self.update()
+            return
+
+        # V2 PiP edge-trim (left/right)
+        if self._drag_mode in ("v2_left", "v2_right") and 0 <= self._drag_idx < len(self.pip_overlays):
+            if not self._pip_drag_notified:
+                self._pip_drag_notified = True
+                self.v2PipDragStarted.emit()
+            if self._drag_mode == "v2_left":
+                end_t = self._drag_orig_start + self._drag_orig_dur
+                ns = self._snap_time(max(0.0, min(end_t - 0.3, self._drag_orig_start + dx_sec)))
+                nd = max(0.3, end_t - ns)
+            else:
+                ne = self._snap_time(max(self._drag_orig_start + 0.3, self._drag_orig_start + self._drag_orig_dur + dx_sec))
+                ns = self._drag_orig_start
+                nd = max(0.3, ne - ns)
+            self.v2PipResized.emit(self._drag_idx, ns, nd, False)
+            self.update()
+            return
+
+        # V2 PiP body move with magnetic snapping
+        if self._dragging_pip_idx >= 0:
             if not self._pip_drag_notified:
                 self._pip_drag_notified = True
                 self.v2PipDragStarted.emit()
             t_sec = self.x_to_sec(pos.x())
-            new_start = max(0.0, round(t_sec - self._pip_drag_offset_sec, 2))
+            raw_start = max(0.0, t_sec - self._pip_drag_offset_sec)
+            new_start = self._snap_time(raw_start, ignore_points=(self._drag_orig_start,))
             self.v2PipMoved.emit(self._dragging_pip_idx, new_start)
             self.sync_content_width(self.parentWidget().width() if self.parentWidget() else 600)
             return
 
-        if self._scrubbing and (event.buttons() & QtCore.Qt.LeftButton):
+        # V1 Clip edge-trim (left/right)
+        if self._drag_mode in ("v1_left", "v1_right") and 0 <= self._drag_idx < len(self.clips):
+            clip = self.clips[self._drag_idx]
+            spd = max(0.2, clip.speed)
+            if self._drag_mode == "v1_left":
+                if clip.is_image:
+                    new_in = 0.0
+                    new_out = max(0.3, min(30.0, round(self._drag_orig_end - dx_sec * spd, 2)))
+                else:
+                    new_in = max(0.0, min(self._drag_orig_end - 0.2, round(self._drag_orig_start + dx_sec * spd, 2)))
+                    new_out = self._drag_orig_end
+            else:
+                max_o = 30.0 if clip.is_image else clip.source_duration
+                new_in = self._drag_orig_start
+                new_out = max(new_in + 0.2, min(max_o, round(self._drag_orig_end + dx_sec * spd, 2)))
+            self.v1ClipTrimmed.emit(self._drag_idx, new_in, new_out, False)
+            self.update()
+            return
+
+        # V1 Clip drag-to-reorder
+        if self._drag_mode == "v1_reorder" and 0 <= self._drag_idx < len(self.clips):
+            if abs(pos.x() - self._drag_origin_x) > 10.0:
+                self._drag_moved_far = True
+                self.setCursor(QtCore.Qt.ClosedHandCursor)
+                spans = self._v1_spans()
+                ins = len(spans)
+                for idx, t0, t1, _c in spans:
+                    mid_x = self.sec_to_x((t0 + t1) * 0.5)
+                    if pos.x() < mid_x:
+                        ins = idx
+                        break
+                self._reorder_insert_idx = ins
+                self.update()
+            return
+
+        if self._scrubbing:
             t_sec = min(max(0.0, self.x_to_sec(pos.x())), max(0.0, self.total_duration()))
             self.playhead_sec = t_sec
             self.globalTimeScrubbed.emit(t_sec)
             self.update()
 
     def mouseReleaseEvent(self, event):
+        if self._drag_mode == "v1_reorder" and self._drag_moved_far and self._reorder_insert_idx >= 0:
+            old_i = self._drag_idx
+            new_i = self._reorder_insert_idx
+            if new_i > old_i:
+                new_i -= 1
+            if 0 <= new_i < len(self.clips) and new_i != old_i:
+                self.v1ClipReordered.emit(old_i, new_i)
+        elif self._drag_mode in ("v1_left", "v1_right") and 0 <= self._drag_idx < len(self.clips):
+            c = self.clips[self._drag_idx]
+            self.v1ClipTrimmed.emit(self._drag_idx, c.trim_in, c.trim_out, True)
+        elif self._drag_mode in ("v2_left", "v2_right") and 0 <= self._drag_idx < len(self.pip_overlays):
+            p = self.pip_overlays[self._drag_idx]
+            self.v2PipResized.emit(self._drag_idx, p.start_time, p.duration, True)
+        elif self._drag_mode in ("t1_move", "t1_left", "t1_right") and 0 <= self._drag_idx < len(self.subtitle_segments):
+            s = self.subtitle_segments[self._drag_idx]
+            self.t1SubChanged.emit(self._drag_idx, s.start_time, s.duration, True)
+
         self._scrubbing = False
         self._dragging_pip_idx = -1
         self._pip_drag_notified = False
+        self._drag_mode = None
+        self._drag_idx = -1
+        self._drag_moved_far = False
+        self._reorder_insert_idx = -1
+        self._snap_guide_sec = None
+        self.setCursor(QtCore.Qt.ArrowCursor)
+        self.update()
 
 
 class MultiTrackTimelineWidget(QtWidgets.QFrame):
-    """Fixed left Track Headers (V2 / V1 / A1) + Horizontally Scrollable Multi-Track Canvas."""
+    """Fixed left Track Headers (T1 / V2 / V1 / A1) + Horizontally Scrollable Multi-Track Canvas."""
 
     globalTimeScrubbed = QtCore.pyqtSignal(float)
     v1ClipSelected = QtCore.pyqtSignal(int)
+    v1ClipTrimmed = QtCore.pyqtSignal(int, float, float, bool)
+    v1ClipReordered = QtCore.pyqtSignal(int, int)
     v2PipSelected = QtCore.pyqtSignal(int)
     v2PipDragStarted = QtCore.pyqtSignal()
     v2PipMoved = QtCore.pyqtSignal(int, float)
+    v2PipResized = QtCore.pyqtSignal(int, float, float, bool)
+    t1SubSelected = QtCore.pyqtSignal(int)
+    t1SubChanged = QtCore.pyqtSignal(int, float, float, bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedHeight(192)
+        self.setFixedHeight(204)
         self.setStyleSheet(
             "MultiTrackTimelineWidget { background-color: #11141B; border: 1px solid #242B39; border-radius: 6px; }"
         )
@@ -461,7 +738,7 @@ class MultiTrackTimelineWidget(QtWidgets.QFrame):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
 
-        # Left fixed track headers column (78px)
+        # Left fixed track headers column (82px)
         hdr_col = QtWidgets.QFrame(self)
         hdr_col.setFixedWidth(82)
         hdr_col.setStyleSheet(
@@ -472,17 +749,22 @@ class MultiTrackTimelineWidget(QtWidgets.QFrame):
         h_lay.setSpacing(0)
 
         self.lbl_tc_hdr = QtWidgets.QLabel("TC")
-        self.lbl_tc_hdr.setFixedHeight(_TimelineTracksCanvas.RULER_H)
+        self.lbl_tc_hdr.setFixedHeight(_TimelineTracksCanvas.RULER_H + 2)
         self.lbl_tc_hdr.setAlignment(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft)
         self.lbl_tc_hdr.setStyleSheet("color: #6E7E99; font-family: Consolas; font-size: 9px; font-weight: bold; border: none;")
 
+        self.lbl_t1 = QtWidgets.QLabel("T1 字幕轨")
+        self.lbl_t1.setFixedHeight(_TimelineTracksCanvas.T1_H + 3)
+        self.lbl_t1.setAlignment(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft)
+        self.lbl_t1.setStyleSheet("color: #FFD875; font-size: 10px; font-weight: bold; border: none;")
+
         self.lbl_v2 = QtWidgets.QLabel("V2 画中画")
-        self.lbl_v2.setFixedHeight(_TimelineTracksCanvas.V2_H + 4)
+        self.lbl_v2.setFixedHeight(_TimelineTracksCanvas.V2_H + 3)
         self.lbl_v2.setAlignment(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft)
         self.lbl_v2.setStyleSheet("color: #C79BFF; font-size: 10px; font-weight: bold; border: none;")
 
         self.lbl_v1 = QtWidgets.QLabel("V1 主视频")
-        self.lbl_v1.setFixedHeight(_TimelineTracksCanvas.V1_H + 4)
+        self.lbl_v1.setFixedHeight(_TimelineTracksCanvas.V1_H + 3)
         self.lbl_v1.setAlignment(QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft)
         self.lbl_v1.setStyleSheet("color: #7CC2FF; font-size: 10px; font-weight: bold; border: none;")
 
@@ -492,6 +774,7 @@ class MultiTrackTimelineWidget(QtWidgets.QFrame):
         self.lbl_a1.setStyleSheet("color: #6BE8D8; font-size: 10px; font-weight: bold; border: none;")
 
         h_lay.addWidget(self.lbl_tc_hdr)
+        h_lay.addWidget(self.lbl_t1)
         h_lay.addWidget(self.lbl_v2)
         h_lay.addWidget(self.lbl_v1)
         h_lay.addWidget(self.lbl_a1)
@@ -511,11 +794,18 @@ class MultiTrackTimelineWidget(QtWidgets.QFrame):
 
         self.canvas.globalTimeScrubbed.connect(self.globalTimeScrubbed)
         self.canvas.v1ClipSelected.connect(self.v1ClipSelected)
+        self.canvas.v1ClipTrimmed.connect(self.v1ClipTrimmed)
+        self.canvas.v1ClipReordered.connect(self.v1ClipReordered)
         self.canvas.v2PipSelected.connect(self.v2PipSelected)
         self.canvas.v2PipDragStarted.connect(self.v2PipDragStarted)
         self.canvas.v2PipMoved.connect(self.v2PipMoved)
+        self.canvas.v2PipResized.connect(self.v2PipResized)
+        self.canvas.t1SubSelected.connect(self.t1SubSelected)
+        self.canvas.t1SubChanged.connect(self.t1SubChanged)
 
-    def set_track_labels(self, v2_txt, v1_txt, a1_txt):
+    def set_track_labels(self, v2_txt, v1_txt, a1_txt, t1_txt=None):
+        if t1_txt is not None:
+            self.lbl_t1.setText(t1_txt)
         self.lbl_v2.setText(v2_txt)
         self.lbl_v1.setText(v1_txt)
         self.lbl_a1.setText(a1_txt)

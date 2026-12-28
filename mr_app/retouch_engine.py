@@ -66,6 +66,7 @@ class _NativeDSPBridge:
         self.lib = None
         base_dir = os.path.dirname(os.path.abspath(__file__))
         candidates = [
+            os.path.join(base_dir, "mr_retouch_dsp_v6.dll"),
             os.path.join(base_dir, "mr_retouch_dsp_v5.dll"),
             os.path.join(base_dir, "mr_retouch_dsp_v4.dll"),
             os.path.join(base_dir, "mr_retouch_dsp_v3.dll"),
@@ -169,6 +170,22 @@ class _NativeDSPBridge:
                         ctypes.c_float,
                     ]
                     lib.mr_upscale_2x_edge_hd.restype = ctypes.c_int
+
+                if hasattr(lib, "mr_apply_straighten_and_perspective"):
+                    lib.mr_apply_straighten_and_perspective.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int,
+                    ]
+                    lib.mr_apply_straighten_and_perspective.restype = ctypes.c_int
+
+                if hasattr(lib, "mr_inpaint_object_removal"):
+                    lib.mr_inpaint_object_removal.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_int,
+                    ]
+                    lib.mr_inpaint_object_removal.restype = ctypes.c_int
 
                 self.lib = lib
                 break
@@ -429,6 +446,72 @@ def evaluate_monotone_curve_256(points):
     return out
 
 
+class LocalMaskLayer:
+    """One independent non-destructive local adjustment mask layer (stackable in RetouchParams.mask_layers)."""
+
+    MASK_FIELDS = (
+        "mask_type", "mask_p0", "mask_p1", "mask_lum_min", "mask_lum_max",
+        "mask_color_rgb", "mask_color_tol", "mask_feather", "mask_invert",
+        "mask_exp", "mask_cont", "mask_sat", "mask_temp", "mask_hue",
+        "mask_clarity", "mask_sharpen", "mask_blur",
+    )
+
+    def __init__(self, mask_type=5, name=""):
+        self.uid = uuid.uuid4().hex[:8]
+        self.name = name or ""
+        self.enabled = True
+        self.mask_type = int(mask_type)
+        self.mask_p0 = (0.50, 0.14) if mask_type == 1 else (0.50, 0.46)
+        self.mask_p1 = (0.50, 0.56) if mask_type == 1 else (0.78, 0.74)
+        self.mask_lum_min = 55
+        self.mask_lum_max = 100
+        self.mask_color_rgb = (78, 152, 235)
+        self.mask_color_tol = 32
+        self.mask_feather = 55
+        self.mask_invert = False
+        self.mask_exp = 0.0
+        self.mask_cont = 0
+        self.mask_sat = 0
+        self.mask_temp = 0
+        self.mask_hue = 0
+        self.mask_clarity = 0
+        self.mask_sharpen = 0
+        self.mask_blur = 0
+        self.brush_mask_img = QtGui.QImage()
+
+    def clone(self):
+        c = LocalMaskLayer(mask_type=self.mask_type, name=self.name)
+        c.uid = self.uid
+        c.enabled = self.enabled
+        for attr in self.MASK_FIELDS:
+            setattr(c, attr, getattr(self, attr))
+        if not self.brush_mask_img.isNull():
+            c.brush_mask_img = self.brush_mask_img.copy()
+        return c
+
+    def has_active_adjustments(self):
+        return self.mask_type in (1, 2, 3, 4, 5) and (
+            abs(self.mask_exp) > 0.005
+            or self.mask_cont != 0
+            or self.mask_sat != 0
+            or self.mask_temp != 0
+            or self.mask_hue != 0
+            or self.mask_clarity != 0
+            or self.mask_sharpen != 0
+            or self.mask_blur != 0
+        )
+
+    def sync_from_params(self, params, brush_mask_img=None):
+        for attr in self.MASK_FIELDS:
+            setattr(self, attr, getattr(params, attr))
+        if brush_mask_img is not None and not brush_mask_img.isNull():
+            self.brush_mask_img = brush_mask_img
+
+    def apply_to_params(self, params):
+        for attr in self.MASK_FIELDS:
+            setattr(params, attr, getattr(self, attr))
+
+
 class RetouchParams:
     """Complete non-destructive Lightroom/Photoshop/Snapseed/醒图 parametric adjustment model."""
 
@@ -506,6 +589,16 @@ class RetouchParams:
         self.mask_sharpen = 0            # 0 .. 100 (Local luminance anti-halo sharpen)
         self.mask_blur = 0               # 0 .. 100 (Local optical bokeh blur)
 
+        # Multi-Layer Non-Destructive Local Mask Stack (Feature 5)
+        self.mask_layers = []
+        self.active_mask_idx = -1
+
+        # Geometry: Free-Angle Straighten & H/V Perspective Keystone Correction (Feature 6)
+        self.straighten_deg = 0.0        # -45.0 .. +45.0 deg
+        self.persp_h = 0                 # -40 .. +40
+        self.persp_v = 0                 # -40 .. +40
+        self.geom_auto_crop = True
+
     def clone(self):
         c = RetouchParams()
         c.preset_id = self.preset_id
@@ -520,13 +613,59 @@ class RetouchParams:
             "mask_feather", "mask_invert",
             "mask_exp", "mask_cont", "mask_sat", "mask_temp", "mask_hue",
             "mask_clarity", "mask_sharpen", "mask_blur",
+            "straighten_deg", "persp_h", "persp_v", "geom_auto_crop",
         ):
             setattr(c, attr, getattr(self, attr))
         c.curves = {k: list(v) for k, v in self.curves.items()}
         c.hsl = {k: list(v) for k, v in self.hsl.items()}
         c.color_wheels = {k: list(v) for k, v in self.color_wheels.items()}
         c.selective_color = {k: list(v) for k, v in self.selective_color.items()}
+        c.mask_layers = [m.clone() for m in self.mask_layers]
+        c.active_mask_idx = self.active_mask_idx
         return c
+
+    def active_mask_layer(self):
+        if 0 <= self.active_mask_idx < len(self.mask_layers):
+            return self.mask_layers[self.active_mask_idx]
+        return None
+
+    def sync_active_layer_from_params(self, brush_mask_img=None):
+        lyr = self.active_mask_layer()
+        if lyr is not None:
+            lyr.sync_from_params(self, brush_mask_img=brush_mask_img)
+
+    def load_active_layer_into_params(self):
+        lyr = self.active_mask_layer()
+        if lyr is not None:
+            lyr.apply_to_params(self)
+        else:
+            self.mask_type = 0
+
+    def add_mask_layer(self, mask_type=5, name="", img_size=None):
+        lyr = LocalMaskLayer(mask_type=mask_type, name=name)
+        if img_size is not None and img_size.width() > 0 and img_size.height() > 0:
+            bm = QtGui.QImage(img_size.width(), img_size.height(), QtGui.QImage.Format_Grayscale8)
+            bm.fill(0)
+            lyr.brush_mask_img = bm
+        self.mask_layers.append(lyr)
+        self.active_mask_idx = len(self.mask_layers) - 1
+        lyr.apply_to_params(self)
+        return lyr
+
+    def remove_mask_layer(self, idx):
+        if not (0 <= idx < len(self.mask_layers)):
+            return False
+        self.mask_layers.pop(idx)
+        if not self.mask_layers:
+            self.active_mask_idx = -1
+            self.mask_type = 0
+        else:
+            self.active_mask_idx = min(idx, len(self.mask_layers) - 1)
+            self.load_active_layer_into_params()
+        return True
+
+    def has_geometry_adjust(self):
+        return abs(self.straighten_deg) >= 0.05 or self.persp_h != 0 or self.persp_v != 0
 
     def to_dict(self):
         return {
@@ -894,8 +1033,216 @@ def upscale_qimage_2x_hd(src_argb, detail_boost=0.55):
     )
 
 
+def render_framed_watermarked_qimage(
+    qimg,
+    max_edge=0,
+    frame_style="none",
+    frame_caption="",
+    watermark_text="",
+    watermark_pos="br",
+    watermark_opacity=0.65,
+):
+    """Applies optional social long-edge resize, Leica/Polaroid white darkroom border, and artist watermark."""
+    if qimg is None or qimg.isNull():
+        return QtGui.QImage()
+    out = qimg.convertToFormat(QtGui.QImage.Format_ARGB32)
+
+    # 1. Optional long-edge resize for social sharing (e.g. 2048px / 3840px)
+    if max_edge and max_edge > 64 and max(out.width(), out.height()) > max_edge:
+        out = out.scaled(
+            int(max_edge), int(max_edge),
+            QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation,
+        ).convertToFormat(QtGui.QImage.Format_ARGB32)
+
+    # 2. Optional Artist Watermark inside photo frame (drawn before outer gallery border)
+    wm = (watermark_text or "").strip()
+    if wm:
+        p = QtGui.QPainter(out)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
+        f_sz = max(14, int(round(min(out.width(), out.height()) * 0.028)))
+        font = QtGui.QFont("Microsoft YaHei UI", f_sz)
+        font.setBold(True)
+        p.setFont(font)
+        fm = QtGui.QFontMetrics(font)
+        tw = fm.horizontalAdvance(wm)
+        th = fm.height()
+        margin = max(18, int(round(min(out.width(), out.height()) * 0.032)))
+        if watermark_pos == "bl":
+            tx, ty = margin, out.height() - margin - th
+        elif watermark_pos == "bc":
+            tx, ty = (out.width() - tw) // 2, out.height() - margin - th
+        else:
+            tx, ty = out.width() - margin - tw, out.height() - margin - th
+        op = max(0.08, min(1.0, float(watermark_opacity)))
+        p.setPen(QtGui.QColor(0, 0, 0, int(round(145 * op))))
+        p.drawText(tx + 2, ty + 2, tw + 8, th + 6, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, wm)
+        p.setPen(QtGui.QColor(255, 255, 255, int(round(245 * op))))
+        p.drawText(tx, ty, tw + 8, th + 6, QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, wm)
+        p.end()
+
+    # 3. Optional Photography White Border (Polaroid / Leica Gallery Frame)
+    if frame_style in ("polaroid", "leica"):
+        iw, ih = out.width(), out.height()
+        side = max(24, int(round(min(iw, ih) * (0.048 if frame_style == "polaroid" else 0.038))))
+        bot = max(72, int(round(min(iw, ih) * (0.145 if frame_style == "polaroid" else 0.125))))
+        fw, fh = iw + side * 2, ih + side + bot
+        framed = QtGui.QImage(fw, fh, QtGui.QImage.Format_RGB32)
+        framed.fill(QtGui.QColor("#FAFAFA"))
+        p = QtGui.QPainter(framed)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p.setRenderHint(QtGui.QPainter.TextAntialiasing, True)
+        # Subtle gallery inner hairline shadow
+        p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 28), 2))
+        p.drawRect(side - 1, side - 1, iw + 1, ih + 1)
+        p.drawImage(side, side, out)
+
+        cap = (frame_caption or "").strip() or "MR STUDIO  ·  DARKROOM EDITION"
+        bot_rect = QtCore.QRect(side, side + ih, iw, bot)
+        if frame_style == "polaroid":
+            f_sz = max(13, int(round(bot * 0.22)))
+            f = QtGui.QFont("Segoe UI", f_sz)
+            f.setLetterSpacing(QtGui.QFont.AbsoluteSpacing, 2.2)
+            p.setFont(f)
+            p.setPen(QtGui.QColor("#2B303A"))
+            p.drawText(bot_rect, QtCore.Qt.AlignCenter, cap)
+        else:
+            # Leica Darkroom style: bold left title + iconic red dot + right metadata caption
+            f_left = QtGui.QFont("Segoe UI", max(14, int(round(bot * 0.25))))
+            f_left.setBold(True)
+            p.setFont(f_left)
+            p.setPen(QtGui.QColor("#171A21"))
+            p.drawText(bot_rect.adjusted(6, 0, -6, 0), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, "MR STUDIO")
+
+            # Subtle red camera dot badge on right
+            dot_r = max(6, int(round(bot * 0.11)))
+            f_right = QtGui.QFont("Consolas", max(11, int(round(bot * 0.18))))
+            p.setFont(f_right)
+            rw = QtGui.QFontMetrics(f_right).horizontalAdvance(cap)
+            rx = bot_rect.right() - rw - 6
+            cy = bot_rect.center().y()
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(QtGui.QColor("#E32636"))
+            p.drawEllipse(QtCore.QPointF(rx - dot_r * 2.0, cy), dot_r, dot_r)
+            p.setPen(QtGui.QColor("#5C6472"))
+            p.drawText(
+                QtCore.QRect(rx, bot_rect.top(), rw + 6, bot_rect.height()),
+                QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter,
+                cap,
+            )
+        p.end()
+        return framed
+    return out
+
+
+def export_qimage_with_options(
+    qimg,
+    out_path,
+    quality=95,
+    max_edge=0,
+    upscale_2x=False,
+    frame_style="none",
+    frame_caption="",
+    watermark_text="",
+    watermark_pos="br",
+    watermark_opacity=0.65,
+):
+    """Full export pipeline: optional 2x HD upscale -> long-edge resize -> watermark -> white frame -> save."""
+    if qimg is None or qimg.isNull() or not out_path:
+        return False
+    img = upscale_qimage_2x_hd(qimg, detail_boost=0.55) if upscale_2x else qimg
+    img = render_framed_watermarked_qimage(
+        img,
+        max_edge=max_edge,
+        frame_style=frame_style,
+        frame_caption=frame_caption,
+        watermark_text=watermark_text,
+        watermark_pos=watermark_pos,
+        watermark_opacity=watermark_opacity,
+    )
+    ext = os.path.splitext(out_path)[1].lower()
+    q_int = max(50, min(100, int(quality)))
+    if ext in (".jpg", ".jpeg"):
+        rgb = QtGui.QImage(img.size(), QtGui.QImage.Format_RGB32)
+        rgb.fill(QtGui.QColor(255, 255, 255))
+        p = QtGui.QPainter(rgb)
+        p.drawImage(0, 0, img)
+        p.end()
+        return bool(rgb.save(out_path, "JPG", q_int))
+    elif ext == ".webp":
+        return bool(img.save(out_path, "WEBP", q_int))
+    else:
+        return bool(img.save(out_path, "PNG"))
+
+
+def _run_single_mask_c(d_ptr, s_ptr, w, h, bpl, mask_obj, show_ov, fallback_brush_img=None):
+    m_cfg = (ctypes.c_float * 16)()
+    m_cfg[0] = float(mask_obj.mask_p0[0]) * w
+    m_cfg[1] = float(mask_obj.mask_p0[1]) * h
+    m_cfg[2] = float(mask_obj.mask_p1[0]) * w
+    m_cfg[3] = float(mask_obj.mask_p1[1]) * h
+    m_cfg[4] = mask_obj.mask_feather / 100.0
+    m_cfg[5] = 1.0 if mask_obj.mask_invert else 0.0
+    m_cfg[6] = mask_obj.mask_lum_min / 100.0
+    m_cfg[7] = mask_obj.mask_lum_max / 100.0
+    cr, cg, cb = mask_obj.mask_color_rgb
+    m_cfg[8] = cr / 255.0
+    m_cfg[9] = cg / 255.0
+    m_cfg[10] = cb / 255.0
+    m_cfg[11] = mask_obj.mask_color_tol / 100.0
+    m_cfg[12] = 1.0 if show_ov else 0.0
+
+    a_cfg = (ctypes.c_float * 8)()
+    a_cfg[0] = float(mask_obj.mask_exp)
+    a_cfg[1] = mask_obj.mask_cont / 100.0
+    a_cfg[2] = mask_obj.mask_sat / 100.0
+    a_cfg[3] = mask_obj.mask_temp / 100.0
+    a_cfg[4] = float(mask_obj.mask_hue)
+    a_cfg[5] = mask_obj.mask_clarity / 100.0
+    a_cfg[6] = mask_obj.mask_sharpen / 100.0
+    a_cfg[7] = mask_obj.mask_blur / 100.0
+
+    if hasattr(NATIVE_DSP.lib, "mr_apply_local_mask_v3"):
+        bm_src = getattr(mask_obj, "brush_mask_img", None)
+        if bm_src is None or bm_src.isNull():
+            bm_src = fallback_brush_img
+        bm_keep = None
+        bm_ptr = ctypes.c_void_p(0)
+        bm_stride = 0
+        if mask_obj.mask_type == 5 and bm_src is not None and not bm_src.isNull():
+            bm_keep = bm_src
+            if bm_keep.width() != w or bm_keep.height() != h:
+                bm_keep = bm_keep.scaled(w, h, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation)
+            if bm_keep.format() != QtGui.QImage.Format_Grayscale8:
+                bm_keep = bm_keep.convertToFormat(QtGui.QImage.Format_Grayscale8)
+            bm_ptr = ctypes.c_void_p(int(bm_keep.bits()))
+            bm_stride = bm_keep.bytesPerLine()
+
+        NATIVE_DSP.lib.mr_apply_local_mask_v3(
+            ctypes.c_void_p(d_ptr),
+            ctypes.c_void_p(s_ptr),
+            bm_ptr,
+            int(bm_stride),
+            ctypes.c_void_p(d_ptr),
+            w, h, bpl,
+            int(mask_obj.mask_type),
+            ctypes.byref(m_cfg),
+            ctypes.byref(a_cfg),
+        )
+    elif mask_obj.mask_type in (1, 2, 3, 4) and hasattr(NATIVE_DSP.lib, "mr_apply_local_mask_v2"):
+        NATIVE_DSP.lib.mr_apply_local_mask_v2(
+            ctypes.c_void_p(d_ptr),
+            ctypes.c_void_p(s_ptr),
+            ctypes.c_void_p(d_ptr),
+            w, h, bpl,
+            int(mask_obj.mask_type),
+            ctypes.byref(m_cfg),
+            ctypes.byref(a_cfg),
+        )
+
+
 def apply_retouch_params_to_qimage(src_argb, params, allow_mask_overlay=False, brush_mask_img=None, show_clipping=False):
-    """Thread-safe standalone native C retouch + 3-way color grading + PS selective color + 3D .cube LUT + 5-mode smart mask runner."""
+    """Thread-safe standalone native C retouch + geometry straighten/perspective + 3-way color grading + PS selective color + 3D .cube LUT + multi-layer local mask runner."""
     if src_argb is None or src_argb.isNull():
         return QtGui.QImage()
     src = (
@@ -905,6 +1252,23 @@ def apply_retouch_params_to_qimage(src_argb, params, allow_mask_overlay=False, b
     )
     w, h = src.width(), src.height()
     bpl = src.bytesPerLine()
+
+    # Stage 0: Non-Destructive Free-Angle Straighten & H/V Perspective Keystone Correction
+    if NATIVE_DSP.lib is not None and params.has_geometry_adjust() and hasattr(
+        NATIVE_DSP.lib, "mr_apply_straighten_and_perspective"
+    ):
+        geom_src = QtGui.QImage(w, h, QtGui.QImage.Format_ARGB32)
+        NATIVE_DSP.lib.mr_apply_straighten_and_perspective(
+            ctypes.c_void_p(int(src.bits())),
+            ctypes.c_void_p(int(geom_src.bits())),
+            w, h, bpl,
+            float(params.straighten_deg),
+            float(params.persp_h),
+            float(params.persp_v),
+            1 if params.geom_auto_crop else 0,
+        )
+        src = geom_src
+
     dst = QtGui.QImage(w, h, QtGui.QImage.Format_ARGB32)
 
     lut_768 = params.build_bgr_lut_768()
@@ -954,87 +1318,23 @@ def apply_retouch_params_to_qimage(src_argb, params, allow_mask_overlay=False, b
                 float(lut_str),
             )
 
-        # Stage 3: 5-Mode Smart Local Mask (Linear / Radial / Luminosity / Color Pick / Hand-Painted Brush Mask
-        # + Local Clarity, Luminance Anti-Halo Sharpen, Optical Bokeh Blur & Red Overlay)
-        show_ov = bool(allow_mask_overlay and params.mask_show_overlay)
-        if params.mask_type in (1, 2, 3, 4, 5) and (params.has_active_local_mask() or show_ov):
-            m_cfg = (ctypes.c_float * 16)()
-            m_cfg[0] = float(params.mask_p0[0]) * w
-            m_cfg[1] = float(params.mask_p0[1]) * h
-            m_cfg[2] = float(params.mask_p1[0]) * w
-            m_cfg[3] = float(params.mask_p1[1]) * h
-            m_cfg[4] = params.mask_feather / 100.0
-            m_cfg[5] = 1.0 if params.mask_invert else 0.0
-            m_cfg[6] = params.mask_lum_min / 100.0
-            m_cfg[7] = params.mask_lum_max / 100.0
-            cr, cg, cb = params.mask_color_rgb
-            m_cfg[8] = cr / 255.0
-            m_cfg[9] = cg / 255.0
-            m_cfg[10] = cb / 255.0
-            m_cfg[11] = params.mask_color_tol / 100.0
-            m_cfg[12] = 1.0 if show_ov else 0.0
-
-            a_cfg = (ctypes.c_float * 8)()
-            a_cfg[0] = float(params.mask_exp)
-            a_cfg[1] = params.mask_cont / 100.0
-            a_cfg[2] = params.mask_sat / 100.0
-            a_cfg[3] = params.mask_temp / 100.0
-            a_cfg[4] = float(params.mask_hue)
-            a_cfg[5] = params.mask_clarity / 100.0
-            a_cfg[6] = params.mask_sharpen / 100.0
-            a_cfg[7] = params.mask_blur / 100.0
-
-            if hasattr(NATIVE_DSP.lib, "mr_apply_local_mask_v3"):
-                bm_keep = None
-                bm_ptr = ctypes.c_void_p(0)
-                bm_stride = 0
-                if params.mask_type == 5 and brush_mask_img is not None and not brush_mask_img.isNull():
-                    bm_keep = brush_mask_img
-                    if bm_keep.width() != w or bm_keep.height() != h:
-                        bm_keep = bm_keep.scaled(w, h, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation)
-                    if bm_keep.format() != QtGui.QImage.Format_Grayscale8:
-                        bm_keep = bm_keep.convertToFormat(QtGui.QImage.Format_Grayscale8)
-                    bm_ptr = ctypes.c_void_p(int(bm_keep.bits()))
-                    bm_stride = bm_keep.bytesPerLine()
-
-                NATIVE_DSP.lib.mr_apply_local_mask_v3(
-                    ctypes.c_void_p(d_ptr),
-                    ctypes.c_void_p(s_ptr),
-                    bm_ptr,
-                    int(bm_stride),
-                    ctypes.c_void_p(d_ptr),
-                    w, h, bpl,
-                    int(params.mask_type),
-                    ctypes.byref(m_cfg),
-                    ctypes.byref(a_cfg),
-                )
-            elif params.mask_type in (1, 2, 3, 4) and hasattr(NATIVE_DSP.lib, "mr_apply_local_mask_v2"):
-                NATIVE_DSP.lib.mr_apply_local_mask_v2(
-                    ctypes.c_void_p(d_ptr),
-                    ctypes.c_void_p(s_ptr),
-                    ctypes.c_void_p(d_ptr),
-                    w, h, bpl,
-                    int(params.mask_type),
-                    ctypes.byref(m_cfg),
-                    ctypes.byref(a_cfg),
-                )
-            elif params.mask_type in (1, 2) and hasattr(NATIVE_DSP.lib, "mr_apply_local_mask_adjust"):
-                NATIVE_DSP.lib.mr_apply_local_mask_adjust(
-                    ctypes.c_void_p(d_ptr),
-                    ctypes.c_void_p(d_ptr),
-                    w, h, bpl,
-                    int(params.mask_type),
-                    float(params.mask_p0[0]) * w,
-                    float(params.mask_p0[1]) * h,
-                    float(params.mask_p1[0]) * w,
-                    float(params.mask_p1[1]) * h,
-                    params.mask_feather / 100.0,
-                    1 if params.mask_invert else 0,
-                    float(params.mask_exp),
-                    params.mask_cont / 100.0,
-                    params.mask_sat / 100.0,
-                    params.mask_temp / 100.0,
-                )
+        # Stage 3: Multi-Layer Non-Destructive Local Mask Stack (or Single Active Mask Fallback)
+        if params.mask_layers:
+            params.sync_active_layer_from_params(brush_mask_img=brush_mask_img)
+            for idx, m_lyr in enumerate(params.mask_layers):
+                if not m_lyr.enabled:
+                    continue
+                is_act = (idx == params.active_mask_idx)
+                show_ov = bool(allow_mask_overlay and params.mask_show_overlay and is_act)
+                if m_lyr.mask_type in (1, 2, 3, 4, 5) and (m_lyr.has_active_adjustments() or show_ov):
+                    _run_single_mask_c(
+                        d_ptr, s_ptr, w, h, bpl, m_lyr, show_ov,
+                        fallback_brush_img=(brush_mask_img if is_act else None),
+                    )
+        else:
+            show_ov = bool(allow_mask_overlay and params.mask_show_overlay)
+            if params.mask_type in (1, 2, 3, 4, 5) and (params.has_active_local_mask() or show_ov):
+                _run_single_mask_c(d_ptr, s_ptr, w, h, bpl, params, show_ov, fallback_brush_img=brush_mask_img)
 
         if show_clipping:
             apply_clipping_warning_inplace(dst)
@@ -1089,9 +1389,27 @@ class MRRetouchSession(QtCore.QObject):
         self.histogramUpdated.emit(self.histogram)
         self.imageUpdated.emit()
 
+    def _active_brush_mask_target(self):
+        lyr = self.params.active_mask_layer()
+        if lyr is not None:
+            w, h = self.base_image.width(), self.base_image.height()
+            if (
+                lyr.brush_mask_img.isNull()
+                or lyr.brush_mask_img.width() != w
+                or lyr.brush_mask_img.height() != h
+                or lyr.brush_mask_img.format() != QtGui.QImage.Format_Grayscale8
+            ):
+                lyr.brush_mask_img = QtGui.QImage(w, h, QtGui.QImage.Format_Grayscale8)
+                lyr.brush_mask_img.fill(0)
+            self.brush_mask_img = lyr.brush_mask_img
+            return lyr
+        return None
+
     def ensure_brush_mask(self):
         if self.base_image.isNull():
             self.brush_mask_img = QtGui.QImage()
+            return
+        if self._active_brush_mask_target() is not None:
             return
         w, h = self.base_image.width(), self.base_image.height()
         if (
@@ -1107,10 +1425,14 @@ class MRRetouchSession(QtCore.QObject):
         if self.base_image.isNull():
             return
         self.push_undo(include_pixels=False, include_mask=True)
-        self.brush_mask_img = QtGui.QImage(
+        fresh = QtGui.QImage(
             self.base_image.width(), self.base_image.height(), QtGui.QImage.Format_Grayscale8
         )
-        self.brush_mask_img.fill(0)
+        fresh.fill(0)
+        self.brush_mask_img = fresh
+        lyr = self.params.active_mask_layer()
+        if lyr is not None:
+            lyr.brush_mask_img = fresh
         self.develop(fast_preview=False)
 
     def paint_brush_mask_segment(self, p0, p1, radius, erase=False, feather=0.65):
@@ -1125,15 +1447,8 @@ class MRRetouchSession(QtCore.QObject):
         step = max(2.0, r * 0.25)
         steps = max(1, int(math.ceil(dist / step)))
 
-        # Paint on ARGB32_Premultiplied scratch or direct Grayscale8 if supported
-        painter = QtGui.QPainter()
-        direct = painter.begin(self.brush_mask_img)
-        if not direct:
-            argb_m = self.brush_mask_img.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
-            painter.begin(argb_m)
-        else:
-            argb_m = None
-
+        argb_m = self.brush_mask_img.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
+        painter = QtGui.QPainter(argb_m)
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
         painter.setPen(QtCore.Qt.NoPen)
         inner_stop = max(0.05, min(0.92, 1.0 - float(feather) * 0.78))
@@ -1153,10 +1468,47 @@ class MRRetouchSession(QtCore.QObject):
             painter.drawEllipse(QtCore.QPointF(cx, cy), r, r)
 
         painter.end()
-        if argb_m is not None:
-            self.brush_mask_img = argb_m.convertToFormat(QtGui.QImage.Format_Grayscale8)
+        self.brush_mask_img = argb_m.convertToFormat(QtGui.QImage.Format_Grayscale8)
+        lyr = self.params.active_mask_layer()
+        if lyr is not None:
+            lyr.brush_mask_img = self.brush_mask_img
 
         self.develop(fast_preview=True)
+
+    def apply_object_removal(self, mask_qimg, iterations=16):
+        """Native C multi-scale onion-peel + harmonic inpainting to seamlessly remove wires/objects."""
+        if (
+            self.base_image.isNull()
+            or mask_qimg is None
+            or mask_qimg.isNull()
+            or NATIVE_DSP.lib is None
+            or not hasattr(NATIVE_DSP.lib, "mr_inpaint_object_removal")
+        ):
+            return False
+        self.push_undo(include_pixels=True)
+        w, h = self.base_image.width(), self.base_image.height()
+        m_img = mask_qimg
+        if m_img.width() != w or m_img.height() != h:
+            m_img = m_img.scaled(w, h, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation)
+        if m_img.format() != QtGui.QImage.Format_Grayscale8:
+            m_img = m_img.convertToFormat(QtGui.QImage.Format_Grayscale8)
+
+        out = QtGui.QImage(w, h, QtGui.QImage.Format_ARGB32)
+        ok = NATIVE_DSP.lib.mr_inpaint_object_removal(
+            ctypes.c_void_p(int(self.base_image.bits())),
+            ctypes.c_void_p(int(m_img.bits())),
+            m_img.bytesPerLine(),
+            ctypes.c_void_p(int(out.bits())),
+            w, h, self.base_image.bytesPerLine(),
+            int(iterations),
+        )
+        if not ok:
+            return False
+        self.base_image = out
+        self.pre_liquify_base = out.copy()
+        self._rebuild_preview_proxy()
+        self.develop(fast_preview=False)
+        return True
 
     # ---------------- A / B / C Look Snapshots & One-Click Auto Light/WB Balance ----------------
 

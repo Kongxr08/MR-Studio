@@ -14,5 +14,6 @@ user_data/
 *.tmp
 *.log
 *.zip
+*.tar.xz
 .DS_Store
 Thumbs.db

@@ -8,6 +8,7 @@ from .retouch_engine import (
     SELECTIVE_COLOR_BANDS,
     delete_user_retouch_preset,
     export_params_as_cube_lut,
+    export_qimage_with_options,
     load_cube_lut_file,
     load_user_retouch_presets,
     save_user_retouch_preset,
@@ -19,6 +20,116 @@ from .retouch_widgets import (
     RetouchHistogramWidget,
 )
 from .async_workers import MRBatchRetouchThread
+
+
+class MRExportPhotoDialog(QtWidgets.QDialog):
+    """Darkroom Export Studio Dialog: Format, Quality, Social/4K/2x Resize, Gallery White Frame & Artist Watermark."""
+
+    def __init__(self, lang="zh", default_2x=False, parent=None):
+        super().__init__(parent)
+        self.lang = lang
+        s = STRINGS[lang]
+        self.setWindowTitle(s["ret_exp_dlg_title"])
+        self.setMinimumWidth(410)
+        self.setStyleSheet(
+            "QDialog { background-color: #181C24; color: #E4ECF8; }"
+            "QLabel { color: #CBD6E8; font-size: 11px; }"
+            "QLineEdit { background-color: #11151C; color: #FFFFFF; border: 1px solid #38465E; border-radius: 4px; padding: 5px 7px; font-size: 11px; }"
+            "QPushButton { background-color: #242B38; color: #DCE6F7; border: 1px solid #3B475C; border-radius: 5px; padding: 6px 12px; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #303A4D; }"
+        )
+        lay = QtWidgets.QVBoxLayout(self)
+        lay.setSpacing(9)
+        form = QtWidgets.QFormLayout()
+        form.setSpacing(8)
+
+        self.cmb_fmt = QtWidgets.QComboBox()
+        self.cmb_fmt.addItem("JPEG (.jpg)", "jpg")
+        self.cmb_fmt.addItem("PNG Lossless (.png)", "png")
+        self.cmb_fmt.addItem("WebP (.webp)", "webp")
+        form.addRow(s["ret_exp_fmt"], self.cmb_fmt)
+
+        q_wrap = QtWidgets.QHBoxLayout()
+        self.sld_qual = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.sld_qual.setRange(60, 100)
+        self.sld_qual.setValue(96)
+        self.lbl_qual = QtWidgets.QLabel("96%")
+        self.lbl_qual.setStyleSheet("color: #8AC4FF; font-family: Consolas;")
+        self.sld_qual.valueChanged.connect(lambda v: self.lbl_qual.setText(f"{v}%"))
+        q_wrap.addWidget(self.sld_qual, 1)
+        q_wrap.addWidget(self.lbl_qual)
+        form.addRow(s["ret_exp_qual"], q_wrap)
+
+        self.cmb_res = QtWidgets.QComboBox()
+        self.cmb_res.addItem(s["ret_exp_res_orig"], ("orig", 0))
+        self.cmb_res.addItem(s["ret_exp_res_2x"],   ("2x", 0))
+        self.cmb_res.addItem(s["ret_exp_res_4k"],   ("max", 3840))
+        self.cmb_res.addItem(s["ret_exp_res_2k"],   ("max", 2048))
+        self.cmb_res.addItem(s["ret_exp_res_1k"],   ("max", 1280))
+        if default_2x:
+            self.cmb_res.setCurrentIndex(1)
+        form.addRow(s["ret_exp_res"], self.cmb_res)
+
+        self.cmb_frame = QtWidgets.QComboBox()
+        self.cmb_frame.addItem(s["ret_exp_frame_none"],     "none")
+        self.cmb_frame.addItem(s["ret_exp_frame_polaroid"], "polaroid")
+        self.cmb_frame.addItem(s["ret_exp_frame_leica"],    "leica")
+        form.addRow(s["ret_exp_frame"], self.cmb_frame)
+
+        self.edt_caption = QtWidgets.QLineEdit("MR STUDIO  ·  DARKROOM EDITION")
+        form.addRow(s["ret_exp_caption"], self.edt_caption)
+
+        self.edt_wm = QtWidgets.QLineEdit("")
+        self.edt_wm.setPlaceholderText("© Your Name / Studio (Optional)")
+        form.addRow(s["ret_exp_wm"], self.edt_wm)
+
+        self.cmb_wm_pos = QtWidgets.QComboBox()
+        self.cmb_wm_pos.addItem(s["ret_exp_wm_br"], "br")
+        self.cmb_wm_pos.addItem(s["ret_exp_wm_bl"], "bl")
+        self.cmb_wm_pos.addItem(s["ret_exp_wm_bc"], "bc")
+        form.addRow(s["ret_exp_wm_pos"], self.cmb_wm_pos)
+
+        op_wrap = QtWidgets.QHBoxLayout()
+        self.sld_wm_op = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.sld_wm_op.setRange(15, 100)
+        self.sld_wm_op.setValue(65)
+        self.lbl_wm_op = QtWidgets.QLabel("65%")
+        self.lbl_wm_op.setStyleSheet("color: #8AC4FF; font-family: Consolas;")
+        self.sld_wm_op.valueChanged.connect(lambda v: self.lbl_wm_op.setText(f"{v}%"))
+        op_wrap.addWidget(self.sld_wm_op, 1)
+        op_wrap.addWidget(self.lbl_wm_op)
+        form.addRow(s["ret_exp_wm_op"], op_wrap)
+
+        lay.addLayout(form)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.addStretch(1)
+        b_cancel = QtWidgets.QPushButton(s["dlg_cancel"])
+        b_cancel.clicked.connect(self.reject)
+        b_ok = QtWidgets.QPushButton(s["ret_exp_confirm"])
+        b_ok.setStyleSheet(
+            "QPushButton { background-color: #1E5A96; color: #FFFFFF; border: 1px solid #4CA4FF; "
+            "border-radius: 5px; padding: 6px 14px; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #2872BC; }"
+        )
+        b_ok.clicked.connect(self.accept)
+        btn_row.addWidget(b_cancel)
+        btn_row.addWidget(b_ok)
+        lay.addLayout(btn_row)
+
+    def get_options(self):
+        rmode, m_edge = self.cmb_res.currentData() or ("orig", 0)
+        return {
+            "fmt": self.cmb_fmt.currentData() or "jpg",
+            "quality": int(self.sld_qual.value()),
+            "upscale_2x": (rmode == "2x"),
+            "max_edge": int(m_edge),
+            "frame_style": self.cmb_frame.currentData() or "none",
+            "frame_caption": self.edt_caption.text().strip(),
+            "watermark_text": self.edt_wm.text().strip(),
+            "watermark_pos": self.cmb_wm_pos.currentData() or "br",
+            "watermark_opacity": self.sld_wm_op.value() / 100.0,
+        }
 
 
 class MRRetouchStudioWorkspace(QtWidgets.QWidget):
@@ -39,6 +150,7 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
 
     TOOL_ITEMS = [
         ("heal",        "ret_tool_heal"),
+        ("inpaint",     "ret_tool_inpaint"),
         ("clone",       "ret_tool_clone"),
         ("liq_push",    "ret_tool_liq_push"),
         ("liq_bloat",   "ret_tool_liq_bloat"),
@@ -98,6 +210,7 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
         self.canvas.localMaskHandlesMoved.connect(self._on_mask_handles_dragged)
         self.canvas.maskColorSampled.connect(self._on_canvas_mask_color_sampled)
         self.canvas.zoomChanged.connect(self._on_canvas_zoom_changed)
+        self.canvas.inpaintApplied.connect(lambda: self.toastRequested.emit(STRINGS[self.lang]["toast_inpaint_done"]))
         self.tabs.currentChanged.connect(self._on_inspector_tab_changed)
 
     def _on_histogram_updated(self, hist):
@@ -218,6 +331,69 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
 
         self.canvas = RetouchCanvasWidget(self.session, center_col)
         c_lay.addWidget(self.canvas, 1)
+
+        # Contextual Geometry Bar (Free-Angle Straighten -45..+45 deg & H/V Perspective, visible in Crop tool)
+        self.geom_bar = QtWidgets.QFrame(center_col)
+        self.geom_bar.setFixedHeight(38)
+        self.geom_bar.setStyleSheet("QFrame { background-color: #151A24; border-top: 1px solid #29364A; }")
+        g_lay = QtWidgets.QHBoxLayout(self.geom_bar)
+        g_lay.setContentsMargins(10, 3, 10, 3)
+        g_lay.setSpacing(8)
+
+        self.lbl_geom_ang = QtWidgets.QLabel("Straighten")
+        self.lbl_geom_ang.setStyleSheet("color: #C7D4E8; font-size: 10px; font-weight: bold; border: none;")
+        self.sld_geom_ang = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.sld_geom_ang.setRange(-450, 450)
+        self.sld_geom_ang.setValue(0)
+        self.sld_geom_ang.setFixedWidth(135)
+        self.sld_geom_ang.sliderPressed.connect(self._on_param_slider_pressed)
+        self.sld_geom_ang.valueChanged.connect(self._on_geom_slider_changed)
+        self.sld_geom_ang.sliderReleased.connect(self._on_param_slider_released)
+        self.val_geom_ang = QtWidgets.QLabel("0.0°")
+        self.val_geom_ang.setStyleSheet("color: #88C2FF; font-family: Consolas; font-size: 10px; min-width: 38px; border: none;")
+
+        self.lbl_geom_ph = QtWidgets.QLabel("Persp H")
+        self.lbl_geom_ph.setStyleSheet("color: #C7D4E8; font-size: 10px; border: none;")
+        self.sld_geom_ph = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.sld_geom_ph.setRange(-40, 40)
+        self.sld_geom_ph.setValue(0)
+        self.sld_geom_ph.setFixedWidth(92)
+        self.sld_geom_ph.sliderPressed.connect(self._on_param_slider_pressed)
+        self.sld_geom_ph.valueChanged.connect(self._on_geom_slider_changed)
+        self.sld_geom_ph.sliderReleased.connect(self._on_param_slider_released)
+        self.val_geom_ph = QtWidgets.QLabel("0")
+        self.val_geom_ph.setStyleSheet("color: #88C2FF; font-family: Consolas; font-size: 10px; min-width: 24px; border: none;")
+
+        self.lbl_geom_pv = QtWidgets.QLabel("Persp V")
+        self.lbl_geom_pv.setStyleSheet("color: #C7D4E8; font-size: 10px; border: none;")
+        self.sld_geom_pv = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.sld_geom_pv.setRange(-40, 40)
+        self.sld_geom_pv.setValue(0)
+        self.sld_geom_pv.setFixedWidth(92)
+        self.sld_geom_pv.sliderPressed.connect(self._on_param_slider_pressed)
+        self.sld_geom_pv.valueChanged.connect(self._on_geom_slider_changed)
+        self.sld_geom_pv.sliderReleased.connect(self._on_param_slider_released)
+        self.val_geom_pv = QtWidgets.QLabel("0")
+        self.val_geom_pv.setStyleSheet("color: #88C2FF; font-family: Consolas; font-size: 10px; min-width: 24px; border: none;")
+
+        self.chk_geom_autocrop = QtWidgets.QCheckBox("Auto-Crop")
+        self.chk_geom_autocrop.setChecked(True)
+        self.chk_geom_autocrop.setStyleSheet("color: #9EE2D8; font-size: 10px; border: none;")
+        self.chk_geom_autocrop.toggled.connect(self._on_geom_autocrop_toggled)
+
+        self.btn_geom_reset = self._make_small_btn(self._reset_geometry)
+
+        for w_g in (
+            self.lbl_geom_ang, self.sld_geom_ang, self.val_geom_ang,
+            self.lbl_geom_ph, self.sld_geom_ph, self.val_geom_ph,
+            self.lbl_geom_pv, self.sld_geom_pv, self.val_geom_pv,
+            self.chk_geom_autocrop,
+        ):
+            g_lay.addWidget(w_g)
+        g_lay.addStretch(1)
+        g_lay.addWidget(self.btn_geom_reset)
+        self.geom_bar.hide()
+        c_lay.addWidget(self.geom_bar)
 
         bot_bar = QtWidgets.QFrame(center_col)
         bot_bar.setFixedHeight(44)
@@ -786,9 +962,29 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
 
         lay.addWidget(self._make_hline())
 
-        # 2. Smart 5-Mode Local Mask (Hand-Painted Brush / Linear / Radial / Luminosity / Color Pick)
+        # 2. Multi-Layer Non-Destructive Local Mask Stack (Feature 5)
         self.lbl_mask_hdr = self._make_sec_label("SMART LOCAL MASKS")
         lay.addWidget(self.lbl_mask_hdr)
+
+        ml_btns = QtWidgets.QHBoxLayout()
+        ml_btns.setSpacing(4)
+        self.btn_mlist_add = self._make_action_btn(self.add_local_mask_layer_clicked, accent="teal")
+        self.btn_mlist_toggle = self._make_small_btn(self.toggle_active_mask_layer_enabled)
+        self.btn_mlist_del = self._make_small_btn(self.delete_active_mask_layer_clicked, danger=True)
+        ml_btns.addWidget(self.btn_mlist_add, 1)
+        ml_btns.addWidget(self.btn_mlist_toggle)
+        ml_btns.addWidget(self.btn_mlist_del)
+        lay.addLayout(ml_btns)
+
+        self.mask_list = QtWidgets.QListWidget(page)
+        self.mask_list.setFixedHeight(74)
+        self.mask_list.setStyleSheet(
+            "QListWidget { background-color: #12161E; color: #DCE6F7; border: 1px solid #2A3346; border-radius: 5px; font-size: 10px; padding: 2px; }"
+            "QListWidget::item { padding: 3px 5px; border-radius: 3px; }"
+            "QListWidget::item:selected { background-color: #214B75; color: #FFFFFF; font-weight: bold; }"
+        )
+        self.mask_list.currentRowChanged.connect(self._on_mask_list_row_selected)
+        lay.addWidget(self.mask_list)
 
         m_grid = QtWidgets.QGridLayout()
         m_grid.setSpacing(4)
@@ -1072,6 +1268,7 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
         self.canvas.set_tool(tool_id)
         self.lbl_clone_hint.setVisible(tool_id == "clone")
         self.crop_sub_wrap.setVisible(tool_id == "crop")
+        self.geom_bar.setVisible(tool_id == "crop")
 
     def _on_brush_prop_changed(self, *_):
         r = self.sld_b_rad.value()
@@ -1259,6 +1456,14 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
             self.chk_mask_show.setChecked(bool(p.mask_show_overlay))
             self.chk_mask_inv.setChecked(bool(p.mask_invert))
             self.btn_clip_warn.setChecked(bool(self.session.show_clipping_warning))
+            self.sld_geom_ang.setValue(int(round(p.straighten_deg * 10.0)))
+            self.val_geom_ang.setText(f"{p.straighten_deg:+.1f}°")
+            self.sld_geom_ph.setValue(int(p.persp_h))
+            self.val_geom_ph.setText(f"{int(p.persp_h):+d}")
+            self.sld_geom_pv.setValue(int(p.persp_v))
+            self.val_geom_pv.setText(f"{int(p.persp_v):+d}")
+            self.chk_geom_autocrop.setChecked(bool(p.geom_auto_crop))
+            self._refresh_mask_layers_list()
             for attr, (_lbl, sld, v_lbl) in self._mask_sliders.items():
                 if attr == "mask_exp":
                     iv = int(round(p.mask_exp * 100))
@@ -1384,6 +1589,130 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
     def _clear_hand_brush_mask(self):
         self.session.clear_brush_mask()
 
+    # ---------------- Geometry Straighten/Perspective & Multi-Mask Layer Stack ----------------
+
+    def _on_geom_slider_changed(self, *_):
+        if self._updating_ui:
+            return
+        if not self._slider_drag_undo_pushed:
+            self.session.push_undo(include_pixels=False)
+            self._slider_drag_undo_pushed = True
+        p = self.session.params
+        p.straighten_deg = self.sld_geom_ang.value() / 10.0
+        p.persp_h = int(self.sld_geom_ph.value())
+        p.persp_v = int(self.sld_geom_pv.value())
+        self.val_geom_ang.setText(f"{p.straighten_deg:+.1f}°")
+        self.val_geom_ph.setText(f"{p.persp_h:+d}")
+        self.val_geom_pv.setText(f"{p.persp_v:+d}")
+        self.session.develop(fast_preview=True)
+        if not isinstance(self.sender(), QtWidgets.QAbstractSlider) or not self.sender().isSliderDown():
+            self._slider_drag_undo_pushed = False
+
+    def _on_geom_autocrop_toggled(self, checked):
+        if self._updating_ui:
+            return
+        self.session.push_undo(include_pixels=False)
+        self.session.params.geom_auto_crop = bool(checked)
+        self.session.develop(fast_preview=False)
+
+    def _reset_geometry(self):
+        self.session.push_undo(include_pixels=False)
+        p = self.session.params
+        p.straighten_deg = 0.0
+        p.persp_h = 0
+        p.persp_v = 0
+        p.geom_auto_crop = True
+        self._sync_inspector_from_params()
+        self.session.develop(fast_preview=False)
+
+    def _mask_type_label(self, mtype):
+        s = STRINGS[self.lang]
+        mapping = {
+            1: s["ret_mask_lin"],
+            2: s["ret_mask_rad"],
+            3: s["ret_mask_lum"],
+            4: s["ret_mask_col"],
+            5: s["ret_mask_brush"],
+        }
+        return mapping.get(int(mtype), s["ret_mask_none"])
+
+    def _refresh_mask_layers_list(self):
+        self.mask_list.blockSignals(True)
+        self.mask_list.clear()
+        p = self.session.params
+        for idx, lyr in enumerate(p.mask_layers):
+            vis = "👁" if lyr.enabled else "○"
+            title = lyr.name or self._mask_type_label(lyr.mask_type)
+            item = QtWidgets.QListWidgetItem(f"{vis} {idx + 1}. {title}")
+            if not lyr.enabled:
+                item.setForeground(QtGui.QColor("#6E7B91"))
+            self.mask_list.addItem(item)
+        if 0 <= p.active_mask_idx < self.mask_list.count():
+            self.mask_list.setCurrentRow(p.active_mask_idx)
+        self.mask_list.blockSignals(False)
+
+    def add_local_mask_layer_clicked(self, mask_type=5):
+        self.session.push_undo(include_pixels=False, include_mask=True)
+        p = self.session.params
+        p.sync_active_layer_from_params(brush_mask_img=self.session.brush_mask_img)
+        sz = self.session.base_image.size() if self.session.has_image() else None
+        lyr = p.add_mask_layer(mask_type=int(mask_type), name="", img_size=sz)
+        self.session.brush_mask_img = lyr.brush_mask_img
+        if int(mask_type) == 5:
+            p.mask_show_overlay = True
+            self._set_mask_brush_paint_mode("add")
+        else:
+            self._set_mask_brush_paint_mode(None)
+        self._sync_inspector_from_params()
+        self.session.develop(fast_preview=False)
+        self.canvas.update()
+        return lyr
+
+    def toggle_active_mask_layer_enabled(self):
+        p = self.session.params
+        lyr = p.active_mask_layer()
+        if lyr is None:
+            return
+        self.session.push_undo(include_pixels=False)
+        lyr.enabled = not lyr.enabled
+        self._refresh_mask_layers_list()
+        self.session.develop(fast_preview=False)
+
+    def delete_active_mask_layer_clicked(self):
+        p = self.session.params
+        if not (0 <= p.active_mask_idx < len(p.mask_layers)):
+            return
+        self.session.push_undo(include_pixels=False, include_mask=True)
+        p.remove_mask_layer(p.active_mask_idx)
+        act = p.active_mask_layer()
+        if act is not None and not act.brush_mask_img.isNull():
+            self.session.brush_mask_img = act.brush_mask_img
+        self._sync_inspector_from_params()
+        self.session.develop(fast_preview=False)
+        self.canvas.update()
+
+    def _on_mask_list_row_selected(self, row):
+        if self._updating_ui or row < 0:
+            return
+        p = self.session.params
+        if row >= len(p.mask_layers) or row == p.active_mask_idx:
+            return
+        p.sync_active_layer_from_params(brush_mask_img=self.session.brush_mask_img)
+        p.active_mask_idx = row
+        p.load_active_layer_into_params()
+        act = p.active_mask_layer()
+        if act is not None:
+            if act.brush_mask_img.isNull() and self.session.has_image():
+                bm = QtGui.QImage(
+                    self.session.base_image.width(), self.session.base_image.height(), QtGui.QImage.Format_Grayscale8
+                )
+                bm.fill(0)
+                act.brush_mask_img = bm
+            self.session.brush_mask_img = act.brush_mask_img
+        self._sync_inspector_from_params()
+        self.session.develop(fast_preview=False)
+        self.canvas.update()
+
     def _set_hold_original(self, held):
         self.canvas.hold_original = bool(held)
         self.canvas.update()
@@ -1431,29 +1760,34 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
         if not self.session.has_image():
             self.toastRequested.emit(s["toast_ret_empty"])
             return
-        default_p = os.path.join(os.path.expanduser("~"), "Pictures", "mr_retouched_photo.png")
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self,
-            s["ret_export_btn"],
-            default_p,
-            "PNG Lossless (*.png);;JPEG High Quality (*.jpg *.jpeg);;WebP Image (*.webp)",
-        )
+        dlg = MRExportPhotoDialog(lang=self.lang, default_2x=self.chk_export_2x.isChecked(), parent=self)
+        if dlg.exec_() != QtWidgets.QDialog.Accepted:
+            return
+        opts = dlg.get_options()
+        ext_map = {
+            "jpg":  (".jpg",  "JPEG High Quality (*.jpg *.jpeg)"),
+            "png":  (".png",  "PNG Lossless (*.png)"),
+            "webp": (".webp", "WebP Image (*.webp)"),
+        }
+        def_ext, filt = ext_map.get(opts["fmt"], (".jpg", "JPEG High Quality (*.jpg *.jpeg)"))
+        default_p = os.path.join(os.path.expanduser("~"), "Pictures", f"mr_retouched_photo{def_ext}")
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, s["ret_export_btn"], default_p, filt)
         if path:
-            full_img = self.session.develop_full_for_export(upscale_2x=self.chk_export_2x.isChecked())
-            ext = os.path.splitext(path)[1].lower()
-            if ext in (".jpg", ".jpeg"):
-                rgb = QtGui.QImage(full_img.size(), QtGui.QImage.Format_RGB32)
-                rgb.fill(QtGui.QColor(255, 255, 255))
-                p = QtGui.QPainter(rgb)
-                p.drawImage(0, 0, full_img)
-                p.end()
-                ok = rgb.save(path, "JPG", 96)
-            elif ext == ".webp":
-                ok = full_img.save(path, "WEBP", 95)
-            else:
-                if not ext:
-                    path += ".png"
-                ok = full_img.save(path, "PNG")
+            if not os.path.splitext(path)[1]:
+                path += def_ext
+            base_out = self.session.develop_full_for_export(upscale_2x=False)
+            ok = export_qimage_with_options(
+                base_out,
+                path,
+                quality=opts["quality"],
+                max_edge=opts["max_edge"],
+                upscale_2x=opts["upscale_2x"],
+                frame_style=opts["frame_style"],
+                frame_caption=opts["frame_caption"],
+                watermark_text=opts["watermark_text"],
+                watermark_pos=opts["watermark_pos"],
+                watermark_opacity=opts["watermark_opacity"],
+            )
             if ok:
                 self.toastRequested.emit(s["toast_ret_exported"] + os.path.basename(path))
 
@@ -1667,31 +2001,45 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
             return
         self.session.push_undo(include_pixels=False)
         p = self.session.params
-        p.mask_type = int(mtype)
-        if int(mtype) in self._mask_mode_btns:
-            self._mask_mode_btns[int(mtype)].setChecked(True)
-        if mtype == 1:
+        mtype_i = int(mtype)
+        if mtype_i > 0 and not p.mask_layers:
+            sz = self.session.base_image.size() if self.session.has_image() else None
+            lyr = p.add_mask_layer(mask_type=mtype_i, name="", img_size=sz)
+            self.session.brush_mask_img = lyr.brush_mask_img
+        else:
+            p.mask_type = mtype_i
+            act = p.active_mask_layer()
+            if act is not None:
+                if mtype_i == 0:
+                    act.enabled = False
+                else:
+                    act.enabled = True
+                    act.mask_type = mtype_i
+        if mtype_i in self._mask_mode_btns:
+            self._mask_mode_btns[mtype_i].setChecked(True)
+        if mtype_i == 1:
             p.mask_p0 = (0.50, 0.12)
             p.mask_p1 = (0.50, 0.54)
-        elif mtype == 2:
+        elif mtype_i == 2:
             p.mask_p0 = (0.50, 0.46)
             p.mask_p1 = (0.78, 0.74)
-        elif mtype == 5:
+        elif mtype_i == 5:
             self.session.ensure_brush_mask()
-            # Automatically turn on Red Preview & Paint Brush so user sees strokes immediately
             p.mask_show_overlay = True
             self.chk_mask_show.blockSignals(True)
             self.chk_mask_show.setChecked(True)
             self.chk_mask_show.blockSignals(False)
             self._set_mask_brush_paint_mode("add")
-        if mtype != 5 and self.canvas.mask_paint_mode is not None:
+        if mtype_i != 5 and self.canvas.mask_paint_mode is not None:
             self._set_mask_brush_paint_mode(None)
-        if mtype != 4 and self.btn_mask_pick.isChecked():
+        if mtype_i != 4 and self.btn_mask_pick.isChecked():
             self.btn_mask_pick.setChecked(False)
-        self.brush_mask_box.setVisible(mtype == 5)
-        self.lum_mask_box.setVisible(mtype == 3)
-        self.col_mask_box.setVisible(mtype == 4)
-        self.canvas.show_mask_overlay = (mtype in (1, 2) and self.tabs.currentIndex() == self.MASK_TAB_INDEX)
+        p.sync_active_layer_from_params(brush_mask_img=self.session.brush_mask_img)
+        self._refresh_mask_layers_list()
+        self.brush_mask_box.setVisible(mtype_i == 5)
+        self.lum_mask_box.setVisible(mtype_i == 3)
+        self.col_mask_box.setVisible(mtype_i == 4)
+        self.canvas.show_mask_overlay = (mtype_i in (1, 2) and self.tabs.currentIndex() == self.MASK_TAB_INDEX)
         self.session.develop(fast_preview=False)
         self.canvas.update()
 
@@ -2005,6 +2353,15 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
         self.btn_cut_to_pip.setText(s["ret_cut_to_pip"])
 
         self.lbl_mask_hdr.setText(s["ret_mask_hdr"])
+        self.btn_mlist_add.setText(s["ret_mlist_add"])
+        self.btn_mlist_toggle.setText(s["ret_mlist_toggle"])
+        self.btn_mlist_del.setText(s["ret_mlist_del"])
+        self._refresh_mask_layers_list()
+        self.lbl_geom_ang.setText(s["ret_geom_angle"])
+        self.lbl_geom_ph.setText(s["ret_geom_ph"])
+        self.lbl_geom_pv.setText(s["ret_geom_pv"])
+        self.chk_geom_autocrop.setText(s["ret_geom_autocrop"])
+        self.btn_geom_reset.setText(s["ret_geom_reset"])
         self._mask_mode_btns[0].setText(s["ret_mask_none"])
         self._mask_mode_btns[5].setText(s["ret_mask_brush"])
         self._mask_mode_btns[1].setText(s["ret_mask_lin"])

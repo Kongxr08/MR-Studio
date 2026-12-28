@@ -109,13 +109,15 @@ class MRVideoExportThread(QtCore.QThread):
         bgm_volume,
         audio_denoise,
         audio_loudnorm,
+        subtitle_segments=None,
         parent=None,
     ):
         super().__init__(parent)
         self.engine = engine
-        # Deep-clone clip & PiP models on main thread so background render is 100% thread-isolated
+        # Deep-clone clip, PiP & T1 subtitle models on main thread so background render is 100% thread-isolated
         self.clips = [c.clone() for c in clips]
         self.pip_overlays = [p.clone() for p in (pip_overlays or [])]
+        self.subtitle_segments = [s.clone() for s in (subtitle_segments or [])]
         self.output_path = output_path
         self.target_w = target_w
         self.target_h = target_h
@@ -132,6 +134,7 @@ class MRVideoExportThread(QtCore.QThread):
                 self.clips,
                 self.output_path,
                 pip_overlays=self.pip_overlays,
+                subtitle_segments=self.subtitle_segments,
                 target_w=self.target_w,
                 target_h=self.target_h,
                 fps=self.fps,

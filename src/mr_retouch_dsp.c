@@ -1891,3 +1891,292 @@ MR_EXPORT int mr_upscale_2x_edge_hd(
     }
     return 1;
 }
+
+static inline void sample_bilinear_argb(
+    const uint8_t* src, int w, int h, int stride, float fx, float fy, uint8_t out_bgra[4]
+) {
+    if (fx < 0.0f) fx = 0.0f; else if (fx > (float)(w - 1)) fx = (float)(w - 1);
+    if (fy < 0.0f) fy = 0.0f; else if (fy > (float)(h - 1)) fy = (float)(h - 1);
+    int x0 = (int)fx;
+    int y0 = (int)fy;
+    int x1 = x0 + 1 < w ? x0 + 1 : w - 1;
+    int y1 = y0 + 1 < h ? y0 + 1 : h - 1;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+    float w00 = (1.0f - tx) * (1.0f - ty);
+    float w10 = tx * (1.0f - ty);
+    float w01 = (1.0f - tx) * ty;
+    float w11 = tx * ty;
+    const uint8_t* p00 = src + (size_t)y0 * stride + x0 * 4;
+    const uint8_t* p10 = src + (size_t)y0 * stride + x1 * 4;
+    const uint8_t* p01 = src + (size_t)y1 * stride + x0 * 4;
+    const uint8_t* p11 = src + (size_t)y1 * stride + x1 * 4;
+    for (int c = 0; c < 4; c++) {
+        float v = p00[c] * w00 + p10[c] * w10 + p01[c] * w01 + p11[c] * w11;
+        out_bgra[c] = clamp_u8(v);
+    }
+}
+
+static inline void geom_map_point(
+    float u, float v, float cx, float cy, float cos_a, float sin_a,
+    float kh, float kv, float zoom_inv, float* out_sx, float* out_sy
+) {
+    float uz = u * zoom_inv;
+    float vz = v * zoom_inv;
+    float denom = 1.0f + kh * uz + kv * vz;
+    if (denom < 0.22f) denom = 0.22f;
+    float px = (uz / denom) * cx;
+    float py = (vz / denom) * cy;
+    float rx = px * cos_a + py * sin_a;
+    float ry = -px * sin_a + py * cos_a;
+    *out_sx = rx + cx;
+    *out_sy = ry + cy;
+}
+
+MR_EXPORT int mr_apply_straighten_and_perspective(
+    const uint8_t* src_bits,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    float angle_deg,
+    float persp_h,
+    float persp_v,
+    int auto_crop
+) {
+    if (!src_bits || !dst_bits || width <= 2 || height <= 2) return 0;
+    if (fabsf(angle_deg) < 0.02f && fabsf(persp_h) < 0.1f && fabsf(persp_v) < 0.1f) {
+        if (src_bits != dst_bits) memcpy(dst_bits, src_bits, (size_t)height * stride);
+        return 1;
+    }
+
+    uint8_t* snap = NULL;
+    const uint8_t* read_src = src_bits;
+    if (src_bits == dst_bits) {
+        snap = (uint8_t*)malloc((size_t)height * (size_t)stride);
+        if (!snap) return 0;
+        memcpy(snap, src_bits, (size_t)height * (size_t)stride);
+        read_src = snap;
+    }
+
+    float cx = (float)(width - 1) * 0.5f;
+    float cy = (float)(height - 1) * 0.5f;
+    float rad = angle_deg * (3.14159265f / 180.0f);
+    float cos_a = cosf(rad);
+    float sin_a = sinf(rad);
+    float kh = persp_h * 0.0055f;
+    float kv = persp_v * 0.0055f;
+
+    // Binary-search exact largest zoom_inv in (0.25, 1.0] so all 4 corners stay inside source frame (zero black corners)
+    float zoom_inv = 1.0f;
+    if (auto_crop) {
+        float lo = 0.25f, hi = 1.0f;
+        static const float cu[4] = { -1.0f, 1.0f, -1.0f, 1.0f };
+        static const float cv[4] = { -1.0f, -1.0f, 1.0f, 1.0f };
+        for (int it = 0; it < 14; it++) {
+            float mid = 0.5f * (lo + hi);
+            int inside = 1;
+            for (int c = 0; c < 4; c++) {
+                float sx, sy;
+                geom_map_point(cu[c], cv[c], cx, cy, cos_a, sin_a, kh, kv, mid, &sx, &sy);
+                if (sx < 0.0f || sx > (float)(width - 1) || sy < 0.0f || sy > (float)(height - 1)) {
+                    inside = 0;
+                    break;
+                }
+            }
+            if (inside) lo = mid; else hi = mid;
+        }
+        zoom_inv = lo;
+    }
+
+    float inv_cx = 1.0f / (cx > 1.0f ? cx : 1.0f);
+    float inv_cy = 1.0f / (cy > 1.0f ? cy : 1.0f);
+
+    for (int y = 0; y < height; y++) {
+        uint8_t* drow = dst_bits + (size_t)y * stride;
+        float v = ((float)y - cy) * inv_cy;
+        for (int x = 0; x < width; x++) {
+            float u = ((float)x - cx) * inv_cx;
+            float sx, sy;
+            geom_map_point(u, v, cx, cy, cos_a, sin_a, kh, kv, zoom_inv, &sx, &sy);
+            int off = x * 4;
+            if (!auto_crop && (sx < 0.0f || sx > (float)(width - 1) || sy < 0.0f || sy > (float)(height - 1))) {
+                drow[off] = 14; drow[off + 1] = 17; drow[off + 2] = 23; drow[off + 3] = 255;
+            } else {
+                uint8_t px[4];
+                sample_bilinear_argb(read_src, width, height, stride, sx, sy, px);
+                drow[off] = px[0]; drow[off + 1] = px[1]; drow[off + 2] = px[2]; drow[off + 3] = px[3];
+            }
+        }
+    }
+
+    free(snap);
+    return 1;
+}
+
+MR_EXPORT int mr_inpaint_object_removal(
+    const uint8_t* src_bits,
+    const uint8_t* mask_bits,
+    int mask_stride,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    int iterations
+) {
+    if (!src_bits || !mask_bits || !dst_bits || width <= 4 || height <= 4) return 0;
+    if (src_bits != dst_bits) {
+        memcpy(dst_bits, src_bits, (size_t)height * (size_t)stride);
+    }
+
+    // 1. Find tight bounding box of painted mask (> 16)
+    int min_x = width, min_y = height, max_x = -1, max_y = -1;
+    for (int y = 0; y < height; y++) {
+        const uint8_t* mrow = mask_bits + (size_t)y * mask_stride;
+        for (int x = 0; x < width; x++) {
+            if (mrow[x] > 16) {
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+            }
+        }
+    }
+    if (max_x < min_x || max_y < min_y) return 1;
+
+    int pad = 20;
+    int rx0 = min_x - pad; if (rx0 < 0) rx0 = 0;
+    int ry0 = min_y - pad; if (ry0 < 0) ry0 = 0;
+    int rx1 = max_x + pad; if (rx1 >= width) rx1 = width - 1;
+    int ry1 = max_y + pad; if (ry1 >= height) ry1 = height - 1;
+    int rw = rx1 - rx0 + 1;
+    int rh = ry1 - ry0 + 1;
+
+    uint8_t* known = (uint8_t*)malloc((size_t)rw * (size_t)rh);
+    uint8_t* orig_hole = (uint8_t*)malloc((size_t)rw * (size_t)rh);
+    float* fbuf = (float*)malloc((size_t)rw * (size_t)rh * 3 * sizeof(float));
+    float* fnext = (float*)malloc((size_t)rw * (size_t)rh * 3 * sizeof(float));
+    if (!known || !orig_hole || !fbuf || !fnext) {
+        free(known); free(orig_hole); free(fbuf); free(fnext);
+        return 0;
+    }
+
+    int unknown_cnt = 0;
+    for (int y = 0; y < rh; y++) {
+        const uint8_t* srow = src_bits + (size_t)(ry0 + y) * stride;
+        const uint8_t* mrow = mask_bits + (size_t)(ry0 + y) * mask_stride;
+        for (int x = 0; x < rw; x++) {
+            int idx = y * rw + x;
+            int gx = rx0 + x;
+            int is_hole = (mrow[gx] > 16) ? 1 : 0;
+            orig_hole[idx] = (uint8_t)is_hole;
+            known[idx] = (uint8_t)(1 - is_hole);
+            if (is_hole) unknown_cnt++;
+            int o = gx * 4;
+            fbuf[idx * 3 + 0] = (float)srow[o];
+            fbuf[idx * 3 + 1] = (float)srow[o + 1];
+            fbuf[idx * 3 + 2] = (float)srow[o + 2];
+        }
+    }
+
+    // 2. Onion-peel inward fill using inverse-distance weighted known 5x5 neighborhood
+    int safety = rw + rh + 8;
+    while (unknown_cnt > 0 && safety-- > 0) {
+        int filled_this_wave = 0;
+        memcpy(fnext, fbuf, (size_t)rw * (size_t)rh * 3 * sizeof(float));
+        for (int y = 0; y < rh; y++) {
+            for (int x = 0; x < rw; x++) {
+                int idx = y * rw + x;
+                if (known[idx]) continue;
+                // Check if adjacent (4-connected) to a previously known pixel (== 1)
+                int adj = 0;
+                if (x > 0 && known[idx - 1] == 1) adj = 1;
+                else if (x + 1 < rw && known[idx + 1] == 1) adj = 1;
+                else if (y > 0 && known[idx - rw] == 1) adj = 1;
+                else if (y + 1 < rh && known[idx + rw] == 1) adj = 1;
+                if (!adj) continue;
+
+                float sb = 0.0f, sg = 0.0f, sr = 0.0f, wsum = 0.0f;
+                for (int dy = -2; dy <= 2; dy++) {
+                    int ny = y + dy;
+                    if (ny < 0 || ny >= rh) continue;
+                    for (int dx = -2; dx <= 2; dx++) {
+                        int nx = x + dx;
+                        if (nx < 0 || nx >= rw) continue;
+                        int nidx = ny * rw + nx;
+                        if (known[nidx] != 1) continue;
+                        float d2 = (float)(dx * dx + dy * dy);
+                        float w = 1.0f / (d2 + 0.25f);
+                        sb += fbuf[nidx * 3 + 0] * w;
+                        sg += fbuf[nidx * 3 + 1] * w;
+                        sr += fbuf[nidx * 3 + 2] * w;
+                        wsum += w;
+                    }
+                }
+                if (wsum > 1e-5f) {
+                    fnext[idx * 3 + 0] = sb / wsum;
+                    fnext[idx * 3 + 1] = sg / wsum;
+                    fnext[idx * 3 + 2] = sr / wsum;
+                    known[idx] = 2; // Mark newly filled in this wave
+                    filled_this_wave++;
+                }
+            }
+        }
+        if (filled_this_wave == 0) break;
+        for (int i = 0; i < rw * rh; i++) {
+            if (known[i] == 2) {
+                known[i] = 1;
+                unknown_cnt--;
+            }
+        }
+        memcpy(fbuf, fnext, (size_t)rw * (size_t)rh * 3 * sizeof(float));
+    }
+
+    // 3. Harmonic Poisson relaxation passes inside the hole for seamless lighting gradient continuity
+    int iters = iterations > 0 ? iterations : 14;
+    if (iters > 40) iters = 40;
+    for (int it = 0; it < iters; it++) {
+        for (int y = 1; y < rh - 1; y++) {
+            for (int x = 1; x < rw - 1; x++) {
+                int idx = y * rw + x;
+                if (!orig_hole[idx]) continue;
+                int iL = idx - 1, iR = idx + 1, iU = idx - rw, iD = idx + rw;
+                for (int c = 0; c < 3; c++) {
+                    float avg = 0.25f * (
+                        fbuf[iL * 3 + c] + fbuf[iR * 3 + c] + fbuf[iU * 3 + c] + fbuf[iD * 3 + c]
+                    );
+                    fbuf[idx * 3 + c] = fbuf[idx * 3 + c] * 0.25f + avg * 0.75f;
+                }
+            }
+        }
+    }
+
+    // 4. Write seamlessly blended result back with subtle local texture micro-variation so it blends organically
+    for (int y = 0; y < rh; y++) {
+        uint8_t* drow = dst_bits + (size_t)(ry0 + y) * stride;
+        const uint8_t* mrow = mask_bits + (size_t)(ry0 + y) * mask_stride;
+        for (int x = 0; x < rw; x++) {
+            int idx = y * rw + x;
+            if (!orig_hole[idx]) continue;
+            int gx = rx0 + x;
+            int o = gx * 4;
+            float alpha = clamp01((float)mrow[gx] / 180.0f);
+            // Subtle deterministic micro-grain matching photo sensor noise
+            uint32_t h_v = (uint32_t)(gx * 374761393u + (ry0 + y) * 668265263u);
+            h_v = (h_v ^ (h_v >> 13)) * 1274126177u;
+            float n_val = (((float)(h_v & 255u) * (1.0f / 255.0f)) - 0.5f) * 3.5f;
+            float nb = fbuf[idx * 3 + 0] + n_val;
+            float ng = fbuf[idx * 3 + 1] + n_val;
+            float nr = fbuf[idx * 3 + 2] + n_val;
+            drow[o]     = clamp_u8((float)drow[o]     * (1.0f - alpha) + nb * alpha);
+            drow[o + 1] = clamp_u8((float)drow[o + 1] * (1.0f - alpha) + ng * alpha);
+            drow[o + 2] = clamp_u8((float)drow[o + 2] * (1.0f - alpha) + nr * alpha);
+        }
+    }
+
+    free(known);
+    free(orig_hole);
+    free(fbuf);
+    free(fnext);
+    return 1;
+}
