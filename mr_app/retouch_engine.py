@@ -4,6 +4,7 @@ import ctypes
 import json
 import math
 import os
+import struct
 import uuid
 from PyQt5 import QtCore, QtGui
 
@@ -66,6 +67,7 @@ class _NativeDSPBridge:
         self.lib = None
         base_dir = os.path.dirname(os.path.abspath(__file__))
         candidates = [
+            os.path.join(base_dir, "mr_retouch_dsp_v7.dll"),
             os.path.join(base_dir, "mr_retouch_dsp_v6.dll"),
             os.path.join(base_dir, "mr_retouch_dsp_v5.dll"),
             os.path.join(base_dir, "mr_retouch_dsp_v4.dll"),
@@ -186,6 +188,23 @@ class _NativeDSPBridge:
                         ctypes.c_int,
                     ]
                     lib.mr_inpaint_object_removal.restype = ctypes.c_int
+
+                if hasattr(lib, "mr_apply_portrait_and_defringe"):
+                    lib.mr_apply_portrait_and_defringe.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                    ]
+                    lib.mr_apply_portrait_and_defringe.restype = ctypes.c_int
+
+                if hasattr(lib, "mr_demosaic_bayer16"):
+                    lib.mr_demosaic_bayer16.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_int, ctypes.c_float, ctypes.c_float,
+                        ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                    ]
+                    lib.mr_demosaic_bayer16.restype = ctypes.c_int
 
                 self.lib = lib
                 break
@@ -540,6 +559,9 @@ class RetouchParams:
         self.denoise = 0       # 0 .. 100
         self.vignette = 0      # -100 (Dark cinema) .. +100 (Dreamy white)
         self.grain = 0         # 0 .. 100 (35mm analog film grain)
+        self.skin_even = 0     # 0 .. 100 (Portrait skin tone evening & redness calm)
+        self.anti_shine = 0    # 0 .. 100 (Portrait T-zone specular anti-shine matte)
+        self.ca_defringe = 0   # 0 .. 100 (Lens purple/green chromatic aberration defringe)
 
         # 4-Channel Spline Tone Curves: Master RGB, Red, Green, Blue
         self.curves = {
@@ -605,7 +627,8 @@ class RetouchParams:
         for attr in (
             "temp", "tint", "exposure", "contrast", "highlights", "shadows",
             "whites", "blacks", "vibrance", "saturation",
-            "skin_smooth", "clarity", "dehaze", "sharpen", "denoise", "vignette", "grain",
+            "skin_smooth", "skin_even", "anti_shine", "ca_defringe",
+            "clarity", "dehaze", "sharpen", "denoise", "vignette", "grain",
             "wheel_balance", "wheel_blending",
             "cube_lut_path", "cube_lut_strength",
             "mask_type", "mask_p0", "mask_p1", "mask_lum_min", "mask_lum_max",
@@ -675,7 +698,9 @@ class RetouchParams:
             "highlights": self.highlights, "shadows": self.shadows,
             "whites": self.whites, "blacks": self.blacks,
             "vibrance": self.vibrance, "saturation": self.saturation,
-            "skin_smooth": self.skin_smooth, "clarity": self.clarity,
+            "skin_smooth": self.skin_smooth, "skin_even": self.skin_even,
+            "anti_shine": self.anti_shine, "ca_defringe": self.ca_defringe,
+            "clarity": self.clarity,
             "dehaze": self.dehaze, "sharpen": self.sharpen,
             "denoise": self.denoise, "vignette": self.vignette, "grain": self.grain,
             "curves": {k: [list(pt) for pt in v] for k, v in self.curves.items()},
@@ -695,7 +720,8 @@ class RetouchParams:
         for attr in (
             "preset_id", "temp", "tint", "exposure", "contrast", "highlights", "shadows",
             "whites", "blacks", "vibrance", "saturation",
-            "skin_smooth", "clarity", "dehaze", "sharpen", "denoise", "vignette", "grain",
+            "skin_smooth", "skin_even", "anti_shine", "ca_defringe",
+            "clarity", "dehaze", "sharpen", "denoise", "vignette", "grain",
             "wheel_balance", "wheel_blending", "cube_lut_path", "cube_lut_strength",
         ):
             if attr in d:
@@ -1287,6 +1313,20 @@ def apply_retouch_params_to_qimage(src_argb, params, allow_mask_overlay=False, b
             ctypes.byref(p_16),
         )
 
+        # Stage 1.5: Native C Portrait Skin Evening, Anti-Shine & Lens Chromatic Aberration Defringe
+        if (
+            (params.skin_even > 0 or params.anti_shine > 0 or params.ca_defringe > 0)
+            and hasattr(NATIVE_DSP.lib, "mr_apply_portrait_and_defringe")
+        ):
+            NATIVE_DSP.lib.mr_apply_portrait_and_defringe(
+                ctypes.c_void_p(d_ptr),
+                ctypes.c_void_p(d_ptr),
+                w, h, bpl,
+                params.skin_even / 100.0,
+                params.anti_shine / 100.0,
+                params.ca_defringe / 100.0,
+            )
+
         # Stage 2: 3-Way Color Grading Wheels + Photoshop Selective Color CMYK + Trilinear .cube 3D LUT
         has_wheels = 1 if params.has_any_color_wheels() else 0
         has_sel = 1 if params.has_any_selective_color() else 0
@@ -1508,6 +1548,7 @@ class MRRetouchSession(QtCore.QObject):
         self.pre_liquify_base = out.copy()
         self._rebuild_preview_proxy()
         self.develop(fast_preview=False)
+
         return True
 
     # ---------------- A / B / C Look Snapshots & One-Click Auto Light/WB Balance ----------------
@@ -1627,6 +1668,7 @@ class MRRetouchSession(QtCore.QObject):
         self.params.reset()
         self._rebuild_preview_proxy()
         self.develop(fast_preview=False)
+
         return True
 
     def reset_to_original_import(self):
@@ -1642,6 +1684,7 @@ class MRRetouchSession(QtCore.QObject):
         self.params.reset()
         self._rebuild_preview_proxy()
         self.develop(fast_preview=False)
+
 
     def reset_parametric_only(self):
         if self.base_image.isNull():
@@ -1752,6 +1795,7 @@ class MRRetouchSession(QtCore.QObject):
         self.pre_liquify_base = out.copy()
         self._rebuild_preview_proxy()
         self.develop(fast_preview=False)
+
         return True
 
     def develop(self, fast_preview=False):
@@ -1813,6 +1857,7 @@ class MRRetouchSession(QtCore.QObject):
         self._rebuild_preview_proxy()
         self.develop(fast_preview=False)
 
+
     def apply_brush_segment(self, tool_id, p0, p1, radius, strength=0.75, clone_offset=(0.0, 0.0)):
         if self.base_image.isNull() or NATIVE_DSP.lib is None:
             return
@@ -1868,6 +1913,7 @@ class MRRetouchSession(QtCore.QObject):
             self.brush_mask_img = self.brush_mask_img.copy(r).convertToFormat(QtGui.QImage.Format_Grayscale8)
         self._rebuild_preview_proxy()
         self.develop(fast_preview=False)
+
         return True
 
     def rotate_90(self, clockwise=True):
@@ -1887,6 +1933,7 @@ class MRRetouchSession(QtCore.QObject):
         self._rebuild_preview_proxy()
         self.develop(fast_preview=False)
 
+
     def flip(self, horizontal=True):
         if self.base_image.isNull():
             return
@@ -1901,3 +1948,237 @@ class MRRetouchSession(QtCore.QObject):
             )
         self._rebuild_preview_proxy()
         self.develop(fast_preview=False)
+
+
+
+
+# ==============================================================================
+# Camera RAW (.DNG / .CR2 / .NEF / .ARW / .ORF / .RAF / .RW2) Zero-Dep Decoder
+# Supports: (1) Native C 16-bit Bayer CFA TIFF/DNG demosaic (mr_demosaic_bayer16)
+#           (2) Embedded full-res JPEG preview extraction from camera RAW containers
+# ==============================================================================
+
+CAMERA_RAW_EXTS = {".dng", ".cr2", ".nef", ".arw", ".orf", ".raf", ".rw2", ".pef", ".srw"}
+
+
+def _read_tiff_ifd_tags(data, offset, endian):
+    tags = {}
+    n_bytes = len(data)
+    if offset <= 0 or offset + 2 > n_bytes:
+        return tags, 0
+    cnt = struct.unpack_from(endian + "H", data, offset)[0]
+    pos = offset + 2
+    type_sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8}
+    for _ in range(min(cnt, 256)):
+        if pos + 12 > n_bytes:
+            break
+        tag, typ, num = struct.unpack_from(endian + "HHI", data, pos)
+        val_off = pos + 8
+        tsz = type_sizes.get(typ, 1)
+        tot = tsz * num
+        if tot <= 4:
+            vpos = val_off
+        else:
+            vpos = struct.unpack_from(endian + "I", data, val_off)[0]
+        if vpos + tot <= n_bytes:
+            if typ == 3:
+                vals = struct.unpack_from(f"{endian}{num}H", data, vpos)
+            elif typ == 4:
+                vals = struct.unpack_from(f"{endian}{num}I", data, vpos)
+            elif typ in (1, 7):
+                vals = data[vpos : vpos + num]
+            elif typ == 5:
+                vals = []
+                for k in range(min(num, 16)):
+                    a, b = struct.unpack_from(endian + "II", data, vpos + k * 8)
+                    vals.append(a / float(b) if b else 0.0)
+                vals = tuple(vals)
+            else:
+                vals = data[vpos : vpos + min(tot, 64)]
+            tags[tag] = vals
+        pos += 12
+    next_ifd = struct.unpack_from(endian + "I", data, pos)[0] if pos + 4 <= n_bytes else 0
+    return tags, next_ifd
+
+
+def _try_decode_bayer16_dng(data):
+    """Decodes an uncompressed 16-bit Bayer CFA TIFF/DNG using Native C mr_demosaic_bayer16."""
+    if len(data) < 16 or NATIVE_DSP.lib is None or not hasattr(NATIVE_DSP.lib, "mr_demosaic_bayer16"):
+        return QtGui.QImage()
+    if data[:2] == b"II":
+        endian = "<"
+    elif data[:2] == b"MM":
+        endian = ">"
+    else:
+        return QtGui.QImage()
+    magic = struct.unpack_from(endian + "H", data, 2)[0]
+    if magic != 42:
+        return QtGui.QImage()
+
+    ifd_queue = [struct.unpack_from(endian + "I", data, 4)[0]]
+    visited = set()
+    wb = (1.0, 1.0, 1.0)
+    best_cfa = None
+
+    while ifd_queue:
+        off = ifd_queue.pop(0)
+        if off <= 0 or off in visited:
+            continue
+        visited.add(off)
+        tags, nxt = _read_tiff_ifd_tags(data, off, endian)
+        if nxt > 0:
+            ifd_queue.append(nxt)
+        for sub_o in tags.get(330, ()):
+            if isinstance(sub_o, int) and sub_o > 0:
+                ifd_queue.append(sub_o)
+        asn = tags.get(50728)
+        if isinstance(asn, tuple) and len(asn) >= 3 and all(v > 1e-4 for v in asn[:3]):
+            r_g = asn[1] / asn[0]
+            b_g = asn[1] / asn[2]
+            wb = (max(0.5, min(4.0, r_g)), 1.0, max(0.5, min(4.0, b_g)))
+
+        photometric = (tags.get(262) or (0,))[0]
+        comp = (tags.get(259) or (1,))[0]
+        bps = (tags.get(258) or (0,))[0]
+        w = (tags.get(256) or (0,))[0]
+        h = (tags.get(257) or (0,))[0]
+        if photometric == 32803 and comp == 1 and bps == 16 and w >= 8 and h >= 8:
+            if best_cfa is None or (w * h > best_cfa[0] * best_cfa[1]):
+                best_cfa = (w, h, tags)
+
+    if best_cfa is None:
+        return QtGui.QImage()
+    w, h, tags = best_cfa
+    offsets = tags.get(273) or ()
+    counts = tags.get(279) or ()
+    if not offsets:
+        return QtGui.QImage()
+    raw_chunks = bytearray()
+    for i, so in enumerate(offsets):
+        sc = counts[i] if i < len(counts) else (w * h * 2)
+        raw_chunks.extend(data[so : so + sc])
+    if len(raw_chunks) < w * h * 2:
+        return QtGui.QImage()
+
+    if endian == ">":
+        vals = struct.unpack(f">{w * h}H", raw_chunks[: w * h * 2])
+        raw_arr = (ctypes.c_uint16 * (w * h))(*vals)
+    else:
+        raw_arr = (ctypes.c_uint16 * (w * h)).from_buffer_copy(raw_chunks[: w * h * 2])
+
+    pat_b = tags.get(33422)
+    bayer_pat = 0
+    if isinstance(pat_b, (bytes, bytearray)) and len(pat_b) >= 4:
+        p4 = tuple(pat_b[:4])
+        bayer_pat = {(0, 1, 1, 2): 0, (2, 1, 1, 0): 1, (1, 0, 2, 1): 2, (1, 2, 0, 1): 3}.get(p4, 0)
+
+    bl_t = tags.get(50714)
+    black_lvl = float(bl_t[0]) if isinstance(bl_t, tuple) and bl_t else 0.0
+    wl_t = tags.get(50717)
+    white_lvl = float(wl_t[0]) if isinstance(wl_t, tuple) and wl_t else 65535.0
+
+    dst = QtGui.QImage(w, h, QtGui.QImage.Format_ARGB32)
+    NATIVE_DSP.lib.mr_demosaic_bayer16(
+        ctypes.byref(raw_arr),
+        ctypes.c_void_p(int(dst.bits())),
+        w, h, dst.bytesPerLine(),
+        int(bayer_pat), black_lvl, white_lvl,
+        float(wb[0]), float(wb[1]), float(wb[2]),
+    )
+    return dst
+
+
+def _extract_largest_embedded_jpeg(data):
+    """Extracts the highest-resolution embedded JPEG preview from CR2/NEF/ARW/DNG RAW containers."""
+    best_qimg = QtGui.QImage()
+    best_area = 0
+    pos = 0
+    n = len(data)
+    scanned = 0
+    while pos < n - 4 and scanned < 14:
+        soi = data.find(b"\xff\xd8\xff", pos)
+        if soi < 0:
+            break
+        eoi = data.find(b"\xff\xd9", soi + 4)
+        if eoi < 0:
+            break
+        cand = data[soi : eoi + 2]
+        if len(cand) > 8192:
+            q = QtGui.QImage.fromData(cand, "JPG")
+            if not q.isNull() and (q.width() * q.height() > best_area):
+                best_area = q.width() * q.height()
+                best_qimg = q
+            scanned += 1
+        pos = eoi + 2
+    return best_qimg
+
+
+def load_photo_or_raw_qimage(path):
+    """Loads standard photos OR Camera RAW files (.DNG/.CR2/.NEF/.ARW/.ORF/.RAF/.RW2).
+    Returns (QImage, is_raw_bool)."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in CAMERA_RAW_EXTS:
+        return QtGui.QImage(path), False
+
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError:
+        return QtGui.QImage(), True
+
+    q = _try_decode_bayer16_dng(data)
+    if not q.isNull():
+        return q, True
+
+    q = _extract_largest_embedded_jpeg(data)
+    if not q.isNull():
+        return q, True
+
+    q = QtGui.QImage(path)
+    return q, True
+
+
+def write_bayer16_dng_sample(out_path, width=256, height=192):
+    """Writes a standards-compliant 16-bit RGGB Bayer CFA .DNG file (for camera RAW pipeline verification)."""
+    w, h = (int(width) // 2) * 2, (int(height) // 2) * 2
+    raw = bytearray(w * h * 2)
+    for y in range(h):
+        for x in range(w):
+            rf = 0.25 + 0.60 * (x / max(1.0, w - 1.0))
+            gf = 0.22 + 0.55 * (1.0 - y / max(1.0, h - 1.0))
+            bf = 0.30 + 0.45 * (y / max(1.0, h - 1.0))
+            if (x - w * 0.5) ** 2 + (y - h * 0.5) ** 2 < (min(w, h) * 0.22) ** 2:
+                rf, gf, bf = 0.92, 0.32, 0.24
+            py, px = y & 1, x & 1
+            val = rf if (py == 0 and px == 0) else (bf if (py == 1 and px == 1) else gf)
+            u16 = max(256, min(65000, int(round(val * 60000.0 + 256.0))))
+            struct.pack_into("<H", raw, (y * w + x) * 2, u16)
+
+    ifd_off = 8
+    n_entries = 11
+    strip_off = ifd_off + 2 + n_entries * 12 + 4
+    entries = [
+        (256, 4, 1, w),
+        (257, 4, 1, h),
+        (258, 3, 1, 16),
+        (259, 3, 1, 1),
+        (262, 3, 1, 32803),
+        (273, 4, 1, strip_off),
+        (277, 3, 1, 1),
+        (278, 4, 1, h),
+        (279, 4, 1, len(raw)),
+        (33422, 1, 4, 0x02010100),
+        (50717, 4, 1, 65000),
+    ]
+    hdr = bytearray()
+    hdr.extend(b"II")
+    hdr.extend(struct.pack("<HI", 42, ifd_off))
+    hdr.extend(struct.pack("<H", len(entries)))
+    for tag, typ, cnt, val in entries:
+        hdr.extend(struct.pack("<HHII", tag, typ, cnt, val))
+    hdr.extend(struct.pack("<I", 0))
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "wb") as f:
+        f.write(hdr)
+        f.write(raw)
+    return os.path.exists(out_path)

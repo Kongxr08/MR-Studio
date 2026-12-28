@@ -1245,6 +1245,7 @@ class MRDrawBottomBar(QtWidgets.QFrame):
     stepRotationRequested = QtCore.pyqtSignal(float)
     resetRotationRequested = QtCore.pyqtSignal()
     symmetryModeChanged = QtCore.pyqtSignal(str)
+    perspectiveModeChanged = QtCore.pyqtSignal(str)
     invertSelectionClicked = QtCore.pyqtSignal()
     deleteSelectionClicked = QtCore.pyqtSignal()
     clearSelectionClicked = QtCore.pyqtSignal()
@@ -1336,6 +1337,29 @@ class MRDrawBottomBar(QtWidgets.QFrame):
 
         lay.addWidget(self._vsep())
 
+        # --- Perspective Ruler (Off | 1-Point | 2-Point) ---
+        self.lbl_persp = QtWidgets.QLabel("透视尺")
+        self.lbl_persp.setStyleSheet("color: #8E99AD; font-size: 10px; font-weight: bold; border: none;")
+        lay.addWidget(self.lbl_persp)
+
+        self.cmb_persp = QtWidgets.QComboBox(self)
+        self.cmb_persp.setFixedWidth(74)
+        self.cmb_persp.setStyleSheet(
+            "QComboBox { background-color: #232732; color: #F5D07A; border: 1px solid #363E50; "
+            "border-radius: 4px; padding: 2px 6px; font-size: 10px; font-weight: bold; }"
+            "QComboBox::drop-down { border: none; width: 16px; }"
+            "QComboBox QAbstractItemView { background-color: #20242E; color: #E4ECF7; "
+            "selection-background-color: #29527A; border: 1px solid #3A4356; }"
+        )
+        for pid, lbl in (("none", "关"), ("1pt", "1点透视"), ("2pt", "2点透视")):
+            self.cmb_persp.addItem(lbl, pid)
+        self.cmb_persp.currentIndexChanged.connect(
+            lambda idx: self.perspectiveModeChanged.emit(self.cmb_persp.itemData(idx) or "none")
+        )
+        lay.addWidget(self.cmb_persp)
+
+        lay.addWidget(self._vsep())
+
         # --- Active Selection Actions (Invert / Clear Pixels / Deselect) ---
         self.btn_sel_inv = QtWidgets.QPushButton("反选")
         self.btn_sel_del = QtWidgets.QPushButton("清空选区")
@@ -1423,6 +1447,14 @@ class MRDrawBottomBar(QtWidgets.QFrame):
         self.btn_sym_off.setText(s["draw_sym_off"])
         self.btn_sym_vert.setText(s["draw_sym_vert"])
         self.btn_sym_rad6.setText(s["draw_sym_rad6"])
+        self.lbl_persp.setText(s["draw_persp_lbl"])
+        self.lbl_persp.setToolTip(s["draw_persp_tip"])
+        self.cmb_persp.setToolTip(s["draw_persp_tip"])
+        self.cmb_persp.blockSignals(True)
+        self.cmb_persp.setItemText(0, s["draw_persp_off"])
+        self.cmb_persp.setItemText(1, s["draw_persp_1pt"])
+        self.cmb_persp.setItemText(2, s["draw_persp_2pt"])
+        self.cmb_persp.blockSignals(False)
         self.btn_sel_inv.setText(s["draw_sel_inv"])
         self.btn_sel_del.setText(s["draw_sel_del"])
         self.btn_sel_clear.setText(s["draw_sel_none"])

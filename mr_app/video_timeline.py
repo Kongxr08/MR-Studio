@@ -42,6 +42,7 @@ class _TimelineTracksCanvas(QtWidgets.QWidget):
         self.clips = []
         self.pip_overlays = []
         self.subtitle_segments = []
+        self.beat_markers = []
         self.selected_v1 = -1
         self.selected_v2 = -1
         self.selected_t1 = -1
@@ -81,6 +82,8 @@ class _TimelineTracksCanvas(QtWidgets.QWidget):
             cands.extend((p.start_time, p.start_time + p.duration))
         for s in self.subtitle_segments:
             cands.extend((s.start_time, s.start_time + s.duration))
+        for bm in self.beat_markers:
+            cands.append(float(bm))
         best = None
         best_d = tol_sec
         for c in cands:
@@ -165,6 +168,22 @@ class _TimelineTracksCanvas(QtWidgets.QWidget):
 
         # 4. A1 Audio & Waveform lane
         self._draw_a1_track(p, spans)
+
+        # 4.2 Golden Musical Beat Markers (diamonds on ruler + dashed gold lines across A1)
+        if self.beat_markers:
+            for bt in self.beat_markers:
+                bx = self.sec_to_x(bt)
+                p.setPen(QtGui.QPen(QtGui.QColor(255, 206, 68, 125), 1.0, QtCore.Qt.DashLine))
+                p.drawLine(QtCore.QPointF(bx, self.RULER_H), QtCore.QPointF(bx, self.TOTAL_H))
+                dia = QtGui.QPolygonF([
+                    QtCore.QPointF(bx, 11.0),
+                    QtCore.QPointF(bx + 4.5, 16.0),
+                    QtCore.QPointF(bx, 21.0),
+                    QtCore.QPointF(bx - 4.5, 16.0),
+                ])
+                p.setPen(QtGui.QPen(QtGui.QColor("#291E05"), 1.0))
+                p.setBrush(QtGui.QColor("#FFD24C"))
+                p.drawPolygon(dia)
 
         # 4.5 Magnetic snap vertical yellow guide line
         if self._snap_guide_sec is not None:

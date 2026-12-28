@@ -20,6 +20,7 @@ from .video_engine import (
     MOTION_PRESETS,
     PIP_KEYFRAME_ANIMS,
     PIP_POSITIONS,
+    SUB_STYLE_PRESETS,
     TRANSITION_PRESETS,
     MRAudioPreviewPlayer,
     MRVideoEngine,
@@ -342,12 +343,24 @@ class VideoMonitorWidget(QtWidgets.QWidget):
         sub_objs = []
         clip = self._active_clip
         if clip is not None and (clip.subtitle or "").strip():
-            sub_objs.append((clip.subtitle.strip(), clip.sub_size, clip.sub_pos, clip.sub_box, clip.sub_stroke, clip.sub_color))
+            sub_objs.append((
+                clip.subtitle.strip(), clip.sub_size, clip.sub_pos, clip.sub_box,
+                clip.sub_stroke, clip.sub_color,
+                getattr(clip, "sub_stroke_color", "#0B0E14"),
+                getattr(clip, "sub_shadow", True),
+                getattr(clip, "sub_style", "classic"),
+            ))
         for seg in self._t1_subs:
             if (seg.text or "").strip():
-                sub_objs.append((seg.text.strip(), seg.sub_size, seg.sub_pos, seg.sub_box, seg.sub_stroke, seg.sub_color))
+                sub_objs.append((
+                    seg.text.strip(), seg.sub_size, seg.sub_pos, seg.sub_box,
+                    seg.sub_stroke, seg.sub_color,
+                    getattr(seg, "sub_stroke_color", "#0B0E14"),
+                    getattr(seg, "sub_shadow", True),
+                    getattr(seg, "sub_style", "classic"),
+                ))
 
-        for txt, s_sz, s_pos, s_box, s_stroke, s_col in sub_objs:
+        for txt, s_sz, s_pos, s_box, s_stroke, s_col, s_scol, s_shadow, s_style in sub_objs:
             scale_f = dh / 720.0
             px_sz = max(13, int(round(s_sz * scale_f)))
             sf = QtGui.QFont("Microsoft YaHei UI", 10)
@@ -382,11 +395,19 @@ class VideoMonitorWidget(QtWidgets.QWidget):
             tx = cx - tw / 2.0
             ty = cy + fm.ascent() - th / 2.0
             path.addText(QtCore.QPointF(tx, ty), sf, txt)
+            if s_shadow:
+                sh_o = max(1.5, 2.6 * scale_f)
+                p.fillPath(path.translated(sh_o, sh_o), QtGui.QBrush(QtGui.QColor(0, 0, 0, 165)))
+            if s_style == "neon":
+                p.strokePath(
+                    path,
+                    QtGui.QPen(QtGui.QColor(56, 228, 255, 115), max(3.5, 8.0 * scale_f), QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin),
+                )
             if s_stroke > 0:
                 sw_p = max(1.2, s_stroke * 1.5 * scale_f)
                 p.strokePath(
                     path,
-                    QtGui.QPen(QtGui.QColor("#0B0E14"), sw_p, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin),
+                    QtGui.QPen(QtGui.QColor(s_scol or "#0B0E14"), sw_p, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin),
                 )
             p.fillPath(path, QtGui.QBrush(QtGui.QColor(s_col or "#FFFFFF")))
 
@@ -658,6 +679,7 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
 
         self.subtitle_segments = []
         self.selected_t1_idx = -1
+        self.beat_markers = []
         self._audio_player = MRAudioPreviewPlayer()
         self._audio_cache_sig = None
         self._audio_cache_wav = None
@@ -750,6 +772,22 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         l_lay.addWidget(self.lbl_bgm_status)
         l_lay.addWidget(self.slider_bgm_vol)
         l_lay.addWidget(self.btn_bgm_clear)
+
+        # Beat Markers (Auto-Detect Musical Beats + Manual 'M' Marker + Clear)
+        beat_row = QtWidgets.QHBoxLayout()
+        beat_row.setSpacing(4)
+        self.btn_beats_auto = self._make_small_btn(self.auto_detect_beats_clicked)
+        self.btn_beats_auto.setStyleSheet(
+            "QPushButton { background-color: #362C14; color: #FFE182; border: 1px solid #755C1D; "
+            "border-radius: 4px; padding: 3px 5px; font-size: 9px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #4D3F1C; color: #FFFFFF; }"
+        )
+        self.btn_beat_mark = self._make_small_btn(self.toggle_beat_marker_at_playhead)
+        self.btn_beats_clear = self._make_small_btn(self.clear_beat_markers)
+        beat_row.addWidget(self.btn_beats_auto, 2)
+        beat_row.addWidget(self.btn_beat_mark, 2)
+        beat_row.addWidget(self.btn_beats_clear, 1)
+        l_lay.addLayout(beat_row)
 
         l_lay.addStretch(1)
         root_lay.addWidget(left_col)
@@ -1449,12 +1487,18 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.cmb_sub_pos = QtWidgets.QComboBox()
         self.cmb_sub_pos.currentIndexChanged.connect(self._on_subtitle_tab_changed)
 
+        self.lbl_sub_style = self._make_field_label("Caption Style")
+        self.cmb_sub_style = QtWidgets.QComboBox()
+        self.cmb_sub_style.currentIndexChanged.connect(self._on_subtitle_style_selected)
+
         sg.addWidget(self.lbl_sub_size, 0, 0)
         sg.addWidget(self.spin_sub_size, 0, 1)
         sg.addWidget(self.lbl_sub_stroke, 1, 0)
         sg.addWidget(self.spin_sub_stroke, 1, 1)
         sg.addWidget(self.lbl_sub_pos, 2, 0)
         sg.addWidget(self.cmb_sub_pos, 2, 1)
+        sg.addWidget(self.lbl_sub_style, 3, 0)
+        sg.addWidget(self.cmb_sub_style, 3, 1)
         lay.addLayout(sg)
 
         self.lbl_sub_color = self._make_field_label("Text Color")
@@ -1511,6 +1555,34 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.chk_clip_mute.setStyleSheet("QCheckBox { color: #D4DDEC; font-size: 11px; border: none; }")
         self.chk_clip_mute.toggled.connect(self._on_audio_tab_changed)
         lay.addWidget(self.chk_clip_mute)
+
+        af_grid = QtWidgets.QGridLayout()
+        af_grid.setHorizontalSpacing(6)
+        af_grid.setVerticalSpacing(5)
+        self.lbl_aud_fi = self._make_field_label("Fade In (s)")
+        self.spin_aud_fi = self._make_dspin(0.0, 5.0, 0.2)
+        self.spin_aud_fi.setValue(0.0)
+        self.spin_aud_fi.valueChanged.connect(self._on_audio_tab_changed)
+        self.lbl_aud_fo = self._make_field_label("Fade Out (s)")
+        self.spin_aud_fo = self._make_dspin(0.0, 5.0, 0.2)
+        self.spin_aud_fo.setValue(0.0)
+        self.spin_aud_fo.valueChanged.connect(self._on_audio_tab_changed)
+        self.lbl_bgm_fades = self._make_field_label("BGM Fade In / Out (s)")
+        bgm_f_row = QtWidgets.QHBoxLayout()
+        bgm_f_row.setSpacing(4)
+        self.spin_bgm_fi = self._make_dspin(0.0, 5.0, 0.2)
+        self.spin_bgm_fi.setValue(0.0)
+        self.spin_bgm_fo = self._make_dspin(0.0, 5.0, 0.2)
+        self.spin_bgm_fo.setValue(1.2)
+        bgm_f_row.addWidget(self.spin_bgm_fi, 1)
+        bgm_f_row.addWidget(self.spin_bgm_fo, 1)
+        af_grid.addWidget(self.lbl_aud_fi, 0, 0)
+        af_grid.addWidget(self.spin_aud_fi, 0, 1)
+        af_grid.addWidget(self.lbl_aud_fo, 1, 0)
+        af_grid.addWidget(self.spin_aud_fo, 1, 1)
+        af_grid.addWidget(self.lbl_bgm_fades, 2, 0)
+        af_grid.addLayout(bgm_f_row, 2, 1)
+        lay.addLayout(af_grid)
 
         lay.addWidget(self._make_hline())
 
@@ -2011,6 +2083,9 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         elif k == QtCore.Qt.Key_C:
             self.split_at_playhead()
             event.accept()
+        elif k == QtCore.Qt.Key_M:
+            self.toggle_beat_marker_at_playhead()
+            event.accept()
         elif k in (QtCore.Qt.Key_Delete, QtCore.Qt.Key_Backspace):
             self.delete_selected_item()
             event.accept()
@@ -2288,8 +2363,8 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
                 self.sld_exp, self.sld_cont, self.sld_high, self.sld_shad, self.sld_temp,
                 self.sld_vib, self.sld_sat, self.sld_vig, self.sld_grain,
                 self.sld_vhsl_h, self.sld_vhsl_s, self.sld_vhsl_l,
-                self.edit_sub, self.spin_sub_size, self.spin_sub_stroke, self.cmb_sub_pos, self.chk_sub_box,
-                self.sld_clip_vol, self.chk_clip_mute,
+                self.edit_sub, self.spin_sub_size, self.spin_sub_stroke, self.cmb_sub_pos, self.cmb_sub_style, self.chk_sub_box,
+                self.sld_clip_vol, self.chk_clip_mute, self.spin_aud_fi, self.spin_aud_fo,
             ):
                 w.setEnabled(has_clip)
 
@@ -2360,6 +2435,8 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
                     self.spin_sub_stroke.setValue(t1_seg.sub_stroke)
                     p_idx = self.cmb_sub_pos.findData(t1_seg.sub_pos)
                     self.cmb_sub_pos.setCurrentIndex(max(0, p_idx))
+                    st_idx = self.cmb_sub_style.findData(getattr(t1_seg, "sub_style", "classic"))
+                    self.cmb_sub_style.setCurrentIndex(max(0, st_idx))
                     self.chk_sub_box.setChecked(t1_seg.sub_box)
                     self._highlight_sub_color_swatch(t1_seg.sub_color)
                 else:
@@ -2368,6 +2445,8 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
                     self.spin_sub_stroke.setValue(clip.sub_stroke)
                     p_idx = self.cmb_sub_pos.findData(clip.sub_pos)
                     self.cmb_sub_pos.setCurrentIndex(max(0, p_idx))
+                    st_idx = self.cmb_sub_style.findData(getattr(clip, "sub_style", "classic"))
+                    self.cmb_sub_style.setCurrentIndex(max(0, st_idx))
                     self.chk_sub_box.setChecked(clip.sub_box)
                     self._highlight_sub_color_swatch(clip.sub_color)
 
@@ -2375,6 +2454,8 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
                 self.sld_clip_vol.setValue(int(round(clip.volume * 100)))
                 self.val_clip_vol.setText(f"{int(round(clip.volume * 100))}%")
                 self.chk_clip_mute.setChecked(clip.muted)
+                self.spin_aud_fi.setValue(float(getattr(clip, "audio_fade_in", 0.0)))
+                self.spin_aud_fo.setValue(float(getattr(clip, "audio_fade_out", 0.0)))
 
             pip = self.active_pip() or (self.pip_overlays[0] if self.pip_overlays else None)
             has_pip = pip is not None
@@ -2783,6 +2864,29 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self._highlight_sub_color_swatch(hex_color)
         self._refresh_monitor_frame(force_extract=False)
 
+    def _on_subtitle_style_selected(self, idx):
+        if self._updating_inspector:
+            return
+        sid = self.cmb_sub_style.itemData(idx)
+        if not sid:
+            return
+        spec = next((sp for sp in SUB_STYLE_PRESETS if sp[0] == sid), None)
+        if spec is None:
+            return
+        _, _k, fill_c, stroke_c, stroke_w, shadow_on, box_on = spec
+        target = self.active_t1_sub() or self.active_clip()
+        if target is None:
+            return
+        target.sub_style = sid
+        target.sub_color = fill_c
+        target.sub_stroke_color = stroke_c
+        target.sub_stroke = stroke_w
+        target.sub_shadow = shadow_on
+        target.sub_box = box_on
+        self._populate_inspector()
+        self.timeline.canvas.update()
+        self._refresh_monitor_frame(force_extract=False)
+
     def _on_audio_tab_changed(self, *_):
         if self._updating_inspector:
             return
@@ -2791,7 +2895,48 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             return
         clip.volume = self.sld_clip_vol.value() / 100.0
         clip.muted = self.chk_clip_mute.isChecked()
+        clip.audio_fade_in = float(self.spin_aud_fi.value())
+        clip.audio_fade_out = float(self.spin_aud_fo.value())
         self.val_clip_vol.setText(f"{self.sld_clip_vol.value()}%")
+        self.timeline.canvas.update()
+
+    def auto_detect_beats_clicked(self):
+        s = STRINGS[self.lang]
+        src = self.bgm_path if (self.bgm_path and os.path.exists(self.bgm_path)) else None
+        if src is None:
+            for c in self.clips:
+                if (not c.is_image) and c.has_audio and os.path.exists(c.source_path):
+                    src = c.source_path
+                    break
+        if not src:
+            self.toastRequested.emit(s["vid_bgm_none"])
+            return []
+        tot = max(4.0, self.total_timeline_duration())
+        beats = self.engine.detect_audio_beats(src, max_dur=tot)
+        self.beat_markers = sorted(set(round(b, 2) for b in beats))
+        self.timeline.canvas.beat_markers = list(self.beat_markers)
+        self.timeline.canvas.update()
+        self.toastRequested.emit(f"{s['toast_beats_detected']}{len(self.beat_markers)}")
+        return list(self.beat_markers)
+
+    def toggle_beat_marker_at_playhead(self):
+        s = STRINGS[self.lang]
+        t = round(self._global_time, 2)
+        near = [b for b in self.beat_markers if abs(b - t) < 0.14]
+        if near:
+            for b in near:
+                self.beat_markers.remove(b)
+            self.toastRequested.emit(f"{s['toast_beat_removed']}{t:.2f}s")
+        else:
+            self.beat_markers.append(t)
+            self.beat_markers.sort()
+            self.toastRequested.emit(f"{s['toast_beat_added']}{t:.2f}s")
+        self.timeline.canvas.beat_markers = list(self.beat_markers)
+        self.timeline.canvas.update()
+
+    def clear_beat_markers(self):
+        self.beat_markers.clear()
+        self.timeline.canvas.beat_markers = []
         self.timeline.canvas.update()
 
     # ---------------- Playback (with Synchronized Real-Time Audio), Split, Trim & Track Editing ----------------
@@ -2799,11 +2944,17 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
     def _audio_mix_signature(self):
         return (
             tuple(
-                (c.source_path, round(c.trim_in, 2), round(c.trim_out, 2), round(c.speed, 2), c.reverse, c.has_audio, c.muted, round(c.volume, 2))
+                (
+                    c.source_path, round(c.trim_in, 2), round(c.trim_out, 2), round(c.speed, 2),
+                    c.reverse, c.has_audio, c.muted, round(c.volume, 2),
+                    round(getattr(c, "audio_fade_in", 0.0), 2), round(getattr(c, "audio_fade_out", 0.0), 2),
+                )
                 for c in self.clips
             ),
             self.bgm_path or "",
             self.slider_bgm_vol.value(),
+            round(self.spin_bgm_fi.value(), 2),
+            round(self.spin_bgm_fo.value(), 2),
         )
 
     def prepare_sync_audio_preview(self):
@@ -2817,7 +2968,11 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
                 os.remove(old_wav)
             except OSError:
                 pass
-        wav = self.engine.build_preview_audio_wav(self.clips, self.bgm_path, self.slider_bgm_vol.value() / 100.0)
+        wav = self.engine.build_preview_audio_wav(
+            self.clips, self.bgm_path, self.slider_bgm_vol.value() / 100.0,
+            bgm_fade_in=float(self.spin_bgm_fi.value()),
+            bgm_fade_out=float(self.spin_bgm_fo.value()),
+        )
         self._audio_cache_sig = sig
         self._audio_cache_wav = wav
         return wav
@@ -3001,11 +3156,14 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             if c.has_anim_cels():
                 c.flush_anim_cels(self.engine.work_dir())
         data = {
-            "format": "MR_VIDEO_PROJECT_V3",
+            "format": "MR_VIDEO_PROJECT_V4",
             "bgm_path": self.bgm_path,
             "bgm_volume": self.slider_bgm_vol.value(),
+            "bgm_fade_in": float(self.spin_bgm_fi.value()),
+            "bgm_fade_out": float(self.spin_bgm_fo.value()),
             "audio_denoise": self.chk_denoise.isChecked(),
             "audio_loudnorm": self.chk_loudnorm.isChecked(),
+            "beat_markers": list(self.beat_markers),
             "clips": [c.to_dict() for c in self.clips],
             "pip_overlays": [p.to_dict() for p in self.pip_overlays],
             "subtitle_segments": [s.to_dict() for s in self.subtitle_segments],
@@ -3042,6 +3200,10 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self._global_time = 0.0
         self._raw_frame_key = None
         self.slider_bgm_vol.setValue(int(data.get("bgm_volume", 80)))
+        self.spin_bgm_fi.setValue(float(data.get("bgm_fade_in", 0.0)))
+        self.spin_bgm_fo.setValue(float(data.get("bgm_fade_out", 1.2)))
+        self.beat_markers = [float(b) for b in data.get("beat_markers", [])]
+        self.timeline.canvas.beat_markers = list(self.beat_markers)
         self.chk_denoise.setChecked(bool(data.get("audio_denoise", False)))
         self.chk_loudnorm.setChecked(bool(data.get("audio_loudnorm", False)))
         self.set_bgm_file(data.get("bgm_path"), push_undo=False)
@@ -3217,6 +3379,8 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             self.chk_denoise.isChecked(),
             self.chk_loudnorm.isChecked(),
             subtitle_segments=self.subtitle_segments,
+            bgm_fade_in=float(self.spin_bgm_fi.value()),
+            bgm_fade_out=float(self.spin_bgm_fo.value()),
             parent=self,
         )
         th.progressChanged.connect(self.prog_bar.setValue)
@@ -3265,6 +3429,11 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.lbl_bgm_hdr.setText(s["vid_bgm_hdr"])
         self.btn_bgm_add.setText(s["vid_bgm_add"])
         self.btn_bgm_clear.setText(s["vid_bgm_clear"])
+        self.btn_beats_auto.setText(s["vid_beats_auto"])
+        self.btn_beats_auto.setToolTip(s["vid_beats_auto_tip"])
+        self.btn_beat_mark.setText(s["vid_beats_mark"])
+        self.btn_beat_mark.setToolTip(s["vid_beats_mark_tip"])
+        self.btn_beats_clear.setText(s["vid_beats_clear"])
         if not self.bgm_path:
             self.lbl_bgm_status.setText(s["vid_bgm_none"])
 
@@ -3384,6 +3553,13 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
                 self.cmb_sub_pos.addItem(s_lbl, sid)
             if cur_sp:
                 self.cmb_sub_pos.setCurrentIndex(max(0, self.cmb_sub_pos.findData(cur_sp)))
+
+            cur_st = self.cmb_sub_style.currentData()
+            self.cmb_sub_style.clear()
+            for sid, skey, *_ in SUB_STYLE_PRESETS:
+                self.cmb_sub_style.addItem(s[skey], sid)
+            if cur_st:
+                self.cmb_sub_style.setCurrentIndex(max(0, self.cmb_sub_style.findData(cur_st)))
         finally:
             self._updating_inspector = False
 
@@ -3446,6 +3622,7 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.lbl_sub_size.setText(s["vid_sub_size"])
         self.lbl_sub_stroke.setText(s["vid_sub_stroke"])
         self.lbl_sub_pos.setText(s["vid_sub_pos"])
+        self.lbl_sub_style.setText(s["vid_sub_style"])
         self.lbl_sub_color.setText(s["vid_sub_color"])
         self.chk_sub_box.setText(s["vid_sub_box"])
         self.btn_srt_in.setText(s["vid_srt_import"])
@@ -3454,6 +3631,9 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         # Tab 4: Audio & Export
         self.lbl_clip_vol.setText(s["vid_clip_vol"])
         self.chk_clip_mute.setText(s["vid_clip_mute"])
+        self.lbl_aud_fi.setText(s["vid_audio_fade_in"])
+        self.lbl_aud_fo.setText(s["vid_audio_fade_out"])
+        self.lbl_bgm_fades.setText(s["vid_bgm_fades"])
         self.chk_denoise.setText(s["vid_dsp_denoise"])
         self.chk_loudnorm.setText(s["vid_dsp_loudnorm"])
         self.lbl_res.setText(s["vid_res"])

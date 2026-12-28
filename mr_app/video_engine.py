@@ -4,6 +4,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import uuid
@@ -85,6 +86,15 @@ PIP_KEYFRAME_ANIMS = [
     ("shake_hit", "vid_anim_shake"),
     ("float_idle", "vid_anim_float"),
     ("custom", "vid_anim_custom"),
+]
+
+# Styled Subtitle Templates: id -> (i18n_key, text_color, stroke_color, stroke_px, shadow_bool, box_bool)
+SUB_STYLE_PRESETS = [
+    ("classic", "vid_sub_st_classic", "#FFFFFF", "#0B0E14", 3, True, True),
+    ("anime",   "vid_sub_st_anime",   "#FFE45E", "#1A1208", 4, True, False),
+    ("neon",    "vid_sub_st_neon",    "#7BF6FF", "#0A3656", 4, True, False),
+    ("cinema",  "vid_sub_st_cinema",  "#F7DFB0", "#14110C", 2, True, True),
+    ("impact",  "vid_sub_st_impact",  "#FFFFFF", "#B8142C", 5, True, False),
 ]
 
 POP_IN_DURATION = 0.42
@@ -197,12 +207,17 @@ class VideoClipItem:
         sub_size=34,
         sub_color="#FFFFFF",
         sub_stroke=3,
+        sub_stroke_color="#0B0E14",
+        sub_shadow=True,
+        sub_style="classic",
         sub_pos="bottom",    # "bottom", "center", "top"
         sub_box=True,
         # Audio
         has_audio=False,
         volume=1.0,
         muted=False,
+        audio_fade_in=0.0,
+        audio_fade_out=0.0,
         width=1920,
         height=1080,
         thumb_qimage=None,
@@ -287,12 +302,17 @@ class VideoClipItem:
         self.sub_size = int(sub_size)
         self.sub_color = sub_color
         self.sub_stroke = int(sub_stroke)
+        self.sub_stroke_color = sub_stroke_color or "#0B0E14"
+        self.sub_shadow = bool(sub_shadow)
+        self.sub_style = sub_style or "classic"
         self.sub_pos = sub_pos
         self.sub_box = bool(sub_box)
 
         self.has_audio = bool(has_audio)
         self.volume = float(volume)
         self.muted = bool(muted)
+        self.audio_fade_in = max(0.0, min(5.0, float(audio_fade_in)))
+        self.audio_fade_out = max(0.0, min(5.0, float(audio_fade_out)))
         self.width = int(width)
         self.height = int(height)
         self.thumb = thumb_qimage
@@ -585,11 +605,16 @@ class VideoClipItem:
             "sub_size": self.sub_size,
             "sub_color": self.sub_color,
             "sub_stroke": self.sub_stroke,
+            "sub_stroke_color": self.sub_stroke_color,
+            "sub_shadow": self.sub_shadow,
+            "sub_style": self.sub_style,
             "sub_pos": self.sub_pos,
             "sub_box": self.sub_box,
             "has_audio": self.has_audio,
             "volume": self.volume,
             "muted": self.muted,
+            "audio_fade_in": self.audio_fade_in,
+            "audio_fade_out": self.audio_fade_out,
             "width": self.width,
             "height": self.height,
         }
@@ -707,6 +732,9 @@ class SubtitleSegmentItem:
         sub_size=36,
         sub_color="#FFFFFF",
         sub_stroke=3,
+        sub_stroke_color="#0B0E14",
+        sub_shadow=True,
+        sub_style="classic",
         sub_pos="bottom",
         sub_box=True,
     ):
@@ -717,6 +745,9 @@ class SubtitleSegmentItem:
         self.sub_size = max(14, min(96, int(sub_size)))
         self.sub_color = sub_color or "#FFFFFF"
         self.sub_stroke = max(0, min(12, int(sub_stroke)))
+        self.sub_stroke_color = sub_stroke_color or "#0B0E14"
+        self.sub_shadow = bool(sub_shadow)
+        self.sub_style = sub_style or "classic"
         self.sub_pos = sub_pos if sub_pos in ("bottom", "center", "top") else "bottom"
         self.sub_box = bool(sub_box)
 
@@ -728,6 +759,9 @@ class SubtitleSegmentItem:
             "sub_size": self.sub_size,
             "sub_color": self.sub_color,
             "sub_stroke": self.sub_stroke,
+            "sub_stroke_color": self.sub_stroke_color,
+            "sub_shadow": self.sub_shadow,
+            "sub_style": self.sub_style,
             "sub_pos": self.sub_pos,
             "sub_box": self.sub_box,
         }
@@ -1199,16 +1233,29 @@ class MRVideoEngine:
             p.setBrush(QtGui.QColor(10, 13, 20, 172))
             p.drawRoundedRect(pill, 8.0, 8.0)
 
-        # Crisp vector QPainterPath text outline + fill
+        # Crisp vector QPainterPath drop shadow + optional neon glow + custom outline + fill
         path = QtGui.QPainterPath()
         tx = cx - tw / 2.0
         ty = cy + fm.ascent() - th / 2.0
         path.addText(QtCore.QPointF(tx, ty), font, text)
 
+        if getattr(clip, "sub_shadow", True):
+            sh_off = max(2.0, 3.0 * scale_factor)
+            sh_path = path.translated(sh_off, sh_off)
+            p.fillPath(sh_path, QtGui.QBrush(QtGui.QColor(0, 0, 0, 165)))
+
+        if getattr(clip, "sub_style", "classic") == "neon":
+            glow_pen = QtGui.QPen(
+                QtGui.QColor(56, 228, 255, 110), max(4.0, 9.0 * scale_factor),
+                QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin,
+            )
+            p.strokePath(path, glow_pen)
+
         if clip.sub_stroke > 0:
             stroke_w = max(1.5, clip.sub_stroke * 1.6 * scale_factor)
+            scol = getattr(clip, "sub_stroke_color", "#0B0E14") or "#0B0E14"
             pen = QtGui.QPen(
-                QtGui.QColor("#0B0E14"), stroke_w,
+                QtGui.QColor(scol), stroke_w,
                 QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin,
             )
             p.strokePath(path, pen)
@@ -1509,12 +1556,62 @@ class MRVideoEngine:
             sub_size=seg.sub_size,
             sub_color=seg.sub_color,
             sub_stroke=seg.sub_stroke,
+            sub_stroke_color=getattr(seg, "sub_stroke_color", "#0B0E14"),
+            sub_shadow=getattr(seg, "sub_shadow", True),
+            sub_style=getattr(seg, "sub_style", "classic"),
             sub_pos=seg.sub_pos,
             sub_box=seg.sub_box,
         )
         return self.render_styled_subtitle_png(dummy, width, height)
 
-    def build_preview_audio_wav(self, clips, bgm_path=None, bgm_volume=0.75):
+    def detect_audio_beats(self, audio_path, max_dur=120.0, min_gap=0.35):
+        """Detects musical drum/onset beats from any audio/video file via 8kHz PCM RMS energy onset flux."""
+        if not audio_path or not os.path.exists(audio_path):
+            return []
+        cmd = [
+            FFMPEG_BIN, "-y", "-i", audio_path,
+            "-t", f"{float(max_dur):.2f}",
+            "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
+        ]
+        res = subprocess.run(cmd, capture_output=True, creationflags=CREATE_NO_WINDOW)
+        raw = res.stdout or b""
+        n_samp = len(raw) // 2
+        if n_samp < 800:
+            return []
+        samples = struct.unpack(f"<{n_samp}h", raw[: n_samp * 2])
+        win = 400  # 50 ms frame at 8000 Hz
+        n_frames = n_samp // win
+        if n_frames < 6:
+            return []
+        energies = []
+        for i in range(n_frames):
+            seg = samples[i * win : (i + 1) * win]
+            rms = math.sqrt(sum(s * s for s in seg) / float(win))
+            energies.append(rms)
+        # Positive half-wave onset flux
+        flux = [0.0] + [max(0.0, energies[i] - energies[i - 1]) for i in range(1, n_frames)]
+        peaks = []
+        last_t = -min_gap
+        half_w = 10
+        for i in range(2, n_frames - 1):
+            if flux[i] <= 220.0:
+                continue
+            if flux[i] < flux[i - 1] or flux[i] < flux[i + 1]:
+                continue
+            lo = max(0, i - half_w)
+            hi = min(n_frames, i + half_w + 1)
+            loc = flux[lo:hi]
+            mean_v = sum(loc) / float(len(loc))
+            var_v = sum((v - mean_v) ** 2 for v in loc) / float(len(loc))
+            thresh = mean_v + 1.25 * math.sqrt(var_v)
+            if flux[i] > max(thresh, 300.0):
+                t_sec = round(i * (win / 8000.0), 2)
+                if t_sec - last_t >= min_gap:
+                    peaks.append(t_sec)
+                    last_t = t_sec
+        return peaks
+
+    def build_preview_audio_wav(self, clips, bgm_path=None, bgm_volume=0.75, bgm_fade_in=0.0, bgm_fade_out=0.0):
         """Rapidly mixes active V1 clip audio + BGM into a cached 44.1kHz stereo WAV for real-time sync playback."""
         has_bgm = bool(bgm_path and os.path.exists(bgm_path) and float(bgm_volume) > 0.01)
         has_clip_aud = any((not c.is_image) and c.has_audio and (not c.muted) and c.volume > 0.01 for c in (clips or []))
@@ -1549,6 +1646,13 @@ class MRVideoEngine:
                     af.extend(self._build_atempo_chain(c.speed))
                     if abs(c.volume - 1.0) > 0.01:
                         af.append(f"volume={c.volume:.2f}")
+                    if getattr(c, "audio_fade_in", 0.0) > 0.05:
+                        fi_d = min(float(c.audio_fade_in), eff * 0.45)
+                        af.append(f"afade=t=in:st=0:d={fi_d:.2f}")
+                    if getattr(c, "audio_fade_out", 0.0) > 0.05:
+                        fo_d = min(float(c.audio_fade_out), eff * 0.45)
+                        fo_st = max(0.0, eff - fo_d)
+                        af.append(f"afade=t=out:st={fo_st:.2f}:d={fo_d:.2f}")
                     af.append("aresample=44100,aformat=channel_layouts=stereo")
                     cmd = [
                         FFMPEG_BIN, "-y",
@@ -1582,12 +1686,20 @@ class MRVideoEngine:
                 subprocess.run(cmd_j, capture_output=True, creationflags=CREATE_NO_WINDOW, check=True)
 
             if has_bgm:
+                bgm_af = [f"volume={float(bgm_volume):.2f}"]
+                if float(bgm_fade_in) > 0.05:
+                    bfi = min(float(bgm_fade_in), tot_dur * 0.45)
+                    bgm_af.append(f"afade=t=in:st=0:d={bfi:.2f}")
+                if float(bgm_fade_out) > 0.05:
+                    bfo = min(float(bgm_fade_out), tot_dur * 0.45)
+                    bgm_af.append(f"afade=t=out:st={max(0.0, tot_dur - bfo):.2f}:d={bfo:.2f}")
+                bgm_af.append("aresample=44100,aformat=channel_layouts=stereo")
                 cmd_m = [
                     FFMPEG_BIN, "-y",
                     "-i", joined_wav,
                     "-stream_loop", "-1", "-i", bgm_path,
                     "-filter_complex",
-                    f"[1:a]volume={float(bgm_volume):.2f},aresample=44100,aformat=channel_layouts=stereo[ab];"
+                    f"[1:a]{','.join(bgm_af)}[ab];"
                     f"[0:a][ab]amix=inputs=2:duration=first:dropout_transition=1[am]",
                     "-map", "[am]", "-t", f"{tot_dur:.3f}", "-ar", "44100", "-ac", "2", out_wav,
                 ]
@@ -1617,6 +1729,8 @@ class MRVideoEngine:
         bitrate="5M",
         bgm_path=None,
         bgm_volume=0.75,
+        bgm_fade_in=0.0,
+        bgm_fade_out=1.2,
         audio_denoise=False,
         audio_loudnorm=False,
         progress_cb=None,
@@ -1753,6 +1867,12 @@ class MRVideoEngine:
                     af.extend(self._build_atempo_chain(clip.speed))
                     if abs(clip.volume - 1.0) > 0.01:
                         af.append(f"volume={clip.volume:.2f}")
+                    if getattr(clip, "audio_fade_in", 0.0) > 0.05:
+                        fi_d = min(float(clip.audio_fade_in), eff_dur * 0.45)
+                        af.append(f"afade=t=in:st=0:d={fi_d:.2f}")
+                    if getattr(clip, "audio_fade_out", 0.0) > 0.05:
+                        fo_d = min(float(clip.audio_fade_out), eff_dur * 0.45)
+                        af.append(f"afade=t=out:st={max(0.0, eff_dur - fo_d):.2f}:d={fo_d:.2f}")
                     if audio_denoise:
                         af.append("afftdn")
                     af.append("aresample=44100,aformat=channel_layouts=stereo")
@@ -2010,11 +2130,17 @@ class MRVideoEngine:
                 af_fin = []
                 if bgm_path and os.path.exists(bgm_path):
                     cmd_fin += ["-stream_loop", "-1", "-i", bgm_path]
-                    fade_st = max(0.0, timeline_dur - 1.2)
+                    bgm_af = [f"volume={float(bgm_volume):.2f}"]
+                    if float(bgm_fade_in) > 0.05:
+                        bfi = min(float(bgm_fade_in), timeline_dur * 0.45)
+                        bgm_af.append(f"afade=t=in:st=0:d={bfi:.2f}")
+                    if float(bgm_fade_out) > 0.05:
+                        bfo = min(float(bgm_fade_out), timeline_dur * 0.45)
+                        bgm_af.append(f"afade=t=out:st={max(0.0, timeline_dur - bfo):.2f}:d={bfo:.2f}")
+                    bgm_af.append("aresample=44100,aformat=channel_layouts=stereo")
                     ln_tail = ",loudnorm" if audio_loudnorm else ""
                     fc_aud = (
-                        f"[1:a]volume={float(bgm_volume):.2f},afade=t=out:st={fade_st:.2f}:d=1.2,"
-                        f"aresample=44100,aformat=channel_layouts=stereo[abgm];"
+                        f"[1:a]{','.join(bgm_af)}[abgm];"
                         f"[0:a][abgm]amix=inputs=2:duration=first:dropout_transition=1{ln_tail}[amixed]"
                     )
                     cmd_fin += ["-filter_complex", fc_aud, "-map", "0:v:0", "-map", "[amixed]"]

@@ -502,6 +502,9 @@ class MRDocument(QtCore.QObject):
     @classmethod
     def load_file(cls, path):
         ext = os.path.splitext(path)[1].lower()
+        if ext == ".psd":
+            from .psd_io import load_psd
+            return load_psd(path)
         if ext in (".mrp", ".zip"):
             with zipfile.ZipFile(path, "r") as zf:
                 manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
@@ -552,6 +555,9 @@ class MRDocument(QtCore.QObject):
             self.set_solo_mode(False)
         self.recomposite_all()
         ext = os.path.splitext(path)[1].lower()
+        if ext == ".psd":
+            from .psd_io import save_psd
+            return save_psd(self, path)
         if ext in (".jpg", ".jpeg"):
             out = QtGui.QImage(self.width, self.height, QtGui.QImage.Format_RGB32)
             out.fill(QtGui.QColor(255, 255, 255))

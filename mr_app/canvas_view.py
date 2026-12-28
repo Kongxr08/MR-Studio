@@ -47,6 +47,17 @@ class MRCanvasView(QtWidgets.QWidget):
         # Symmetry Ruler ("none", "vertical", "radial6")
         self.symmetry_mode = "none"
 
+        # Perspective Ruler ("none", "1pt", "2pt") + Shift Straight-Line Assist
+        self.persp_mode = "none"
+        self.persp_vp1 = QtCore.QPointF(750.0, 880.0)
+        self.persp_vp2 = QtCore.QPointF(1290.0, 880.0)
+        self._dragging_vp = 0  # 0=none, 1=vp1, 2=vp2
+        self._stroke_start_pt = QtCore.QPointF()
+        self._persp_locked_dir = None
+        self._shift_line_active = False
+        self._shift_line_p0 = QtCore.QPointF()
+        self._shift_line_p1 = QtCore.QPointF()
+
         # Selection Marquee / Lasso state (in document coordinates)
         self.selection_path = QtGui.QPainterPath()
         self._sel_dragging = False
@@ -101,6 +112,7 @@ class MRCanvasView(QtWidgets.QWidget):
         self.document = doc
         if doc is not None:
             doc.canvasUpdated.connect(self._on_doc_updated)
+            self._reset_perspective_vps()
             QtCore.QTimer.singleShot(20, self.fit_to_view)
         self.update()
 
@@ -143,6 +155,51 @@ class MRCanvasView(QtWidgets.QWidget):
     def set_symmetry_mode(self, mode):
         self.symmetry_mode = mode if mode in ("none", "vertical", "radial6") else "none"
         self.update()
+
+    def _reset_perspective_vps(self):
+        if self.document is None:
+            return
+        w, h = float(self.document.width), float(self.document.height)
+        if self.persp_mode == "2pt":
+            self.persp_vp1 = QtCore.QPointF(w * 0.14, h * 0.44)
+            self.persp_vp2 = QtCore.QPointF(w * 0.86, h * 0.44)
+        else:
+            self.persp_vp1 = QtCore.QPointF(w * 0.50, h * 0.44)
+            self.persp_vp2 = QtCore.QPointF(w * 0.86, h * 0.44)
+
+    def set_perspective_mode(self, mode):
+        mode = mode if mode in ("none", "1pt", "2pt") else "none"
+        changed = mode != self.persp_mode
+        self.persp_mode = mode
+        if changed and mode != "none":
+            self._reset_perspective_vps()
+        self.update()
+
+    def _snap_to_perspective(self, dpos):
+        """Magnetically snaps brush stroke position along the closest 1-pt or 2-pt perspective ray."""
+        if self.persp_mode not in ("1pt", "2pt"):
+            return dpos
+        p0 = self._stroke_start_pt
+        vx = dpos.x() - p0.x()
+        vy = dpos.y() - p0.y()
+        dist = math.hypot(vx, vy)
+        if self._persp_locked_dir is None:
+            if dist < 6.0:
+                return dpos
+            ux, uy = vx / dist, vy / dist
+            candidates = [(0.0, 1.0)]
+            if self.persp_mode == "1pt":
+                candidates.append((1.0, 0.0))
+            for vp in ([self.persp_vp1] if self.persp_mode == "1pt" else [self.persp_vp1, self.persp_vp2]):
+                dx, dy = vp.x() - p0.x(), vp.y() - p0.y()
+                d_vp = math.hypot(dx, dy)
+                if d_vp > 8.0:
+                    candidates.append((dx / d_vp, dy / d_vp))
+            best = max(candidates, key=lambda c: abs(ux * c[0] + uy * c[1]))
+            self._persp_locked_dir = best
+        ax, ay = self._persp_locked_dir
+        proj = vx * ax + vy * ay
+        return QtCore.QPointF(p0.x() + ax * proj, p0.y() + ay * proj)
 
     # ---------------- Local Selection Helpers (Rect / Lasso) ----------------
 
@@ -335,6 +392,50 @@ class MRCanvasView(QtWidgets.QWidget):
             p.setBrush(QtGui.QColor("#3AE8E2"))
             p.drawEllipse(QtCore.QPointF(cx, cy), 4.5 / max(0.15, self.zoom), 4.5 / max(0.15, self.zoom))
 
+        # Perspective Ruler Live Golden Guide Fan & Draggable Vanishing Points (1-Pt / 2-Pt)
+        if self.persp_mode in ("1pt", "2pt"):
+            w_doc, h_doc = float(self.document.width), float(self.document.height)
+            ray_len = math.hypot(w_doc, h_doc) * 1.6
+            inv_z = 1.0 / max(0.15, self.zoom)
+            p.save()
+            p.setClipRect(doc_rect)
+            # Horizon line
+            hz_y = self.persp_vp1.y()
+            p.setPen(QtGui.QPen(QtGui.QColor(255, 198, 72, 200), 1.4 * inv_z, QtCore.Qt.SolidLine))
+            p.drawLine(QtCore.QPointF(0.0, hz_y), QtCore.QPointF(w_doc, hz_y))
+            # Radiating guide fans from VP1 (and VP2 in 2pt)
+            vps = [(self.persp_vp1, QtGui.QColor(255, 190, 68, 115))]
+            if self.persp_mode == "2pt":
+                vps.append((self.persp_vp2, QtGui.QColor(115, 210, 255, 115)))
+            for vp, col in vps:
+                p.setPen(QtGui.QPen(col, 1.0 * inv_z, QtCore.Qt.DashLine))
+                for k in range(16):
+                    ang = math.radians(k * 22.5)
+                    p.drawLine(vp, QtCore.QPointF(vp.x() + math.cos(ang) * ray_len, vp.y() + math.sin(ang) * ray_len))
+            p.restore()
+
+            # Draw draggable Vanishing Point diamond handles (visible even if dragged outside canvas!)
+            vp_list = [(self.persp_vp1, QtGui.QColor("#FFC247"))]
+            if self.persp_mode == "2pt":
+                vp_list.append((self.persp_vp2, QtGui.QColor("#5ECBFF")))
+            hr = 7.0 * inv_z
+            for vp, col in vp_list:
+                p.setPen(QtGui.QPen(QtGui.QColor("#0F131A"), 1.6 * inv_z))
+                p.setBrush(col)
+                dia = QtGui.QPolygonF([
+                    QtCore.QPointF(vp.x(), vp.y() - hr),
+                    QtCore.QPointF(vp.x() + hr, vp.y()),
+                    QtCore.QPointF(vp.x(), vp.y() + hr),
+                    QtCore.QPointF(vp.x() - hr, vp.y()),
+                ])
+                p.drawPolygon(dia)
+
+        # Shift Straight-Line Live Preview
+        if self._shift_line_active:
+            inv_z = 1.0 / max(0.15, self.zoom)
+            p.setPen(QtGui.QPen(QtGui.QColor("#4DC4FF"), 1.8 * inv_z, QtCore.Qt.DashLine))
+            p.drawLine(self._shift_line_p0, self._shift_line_p1)
+
         # Active Selection Marching Ants Outline (animated!)
         if self.has_selection():
             p.setBrush(QtCore.Qt.NoBrush)
@@ -456,6 +557,19 @@ class MRCanvasView(QtWidgets.QWidget):
             return
 
         if event.button() == QtCore.Qt.LeftButton:
+            # Hit-test draggable Perspective Vanishing Point handles first
+            if self.persp_mode in ("1pt", "2pt"):
+                vp1_w = self.doc_to_widget(self.persp_vp1)
+                if math.hypot(wpos.x() - vp1_w.x(), wpos.y() - vp1_w.y()) <= 15.0:
+                    self._dragging_vp = 1
+                    self.setCursor(QtCore.Qt.ClosedHandCursor)
+                    return
+                if self.persp_mode == "2pt":
+                    vp2_w = self.doc_to_widget(self.persp_vp2)
+                    if math.hypot(wpos.x() - vp2_w.x(), wpos.y() - vp2_w.y()) <= 15.0:
+                        self._dragging_vp = 2
+                        self.setCursor(QtCore.Qt.ClosedHandCursor)
+                        return
             dpos = self.widget_to_doc(wpos)
             init_press = 0.28 if self.current_tool == "gpen" else 0.88
             self._handle_pointer_press(dpos, init_press, event.modifiers())
@@ -464,6 +578,18 @@ class MRCanvasView(QtWidgets.QWidget):
         wpos = event.localPos()
         self._cursor_widget_pos = wpos
         if self._using_tablet:
+            return
+
+        if self._dragging_vp:
+            dpos = self.widget_to_doc(wpos)
+            if self._dragging_vp == 1:
+                self.persp_vp1 = dpos
+                if self.persp_mode == "2pt":
+                    self.persp_vp2 = QtCore.QPointF(self.persp_vp2.x(), dpos.y())
+            else:
+                self.persp_vp2 = dpos
+                self.persp_vp1 = QtCore.QPointF(self.persp_vp1.x(), dpos.y())
+            self.update()
             return
 
         if self._rotating_view:
@@ -495,6 +621,11 @@ class MRCanvasView(QtWidgets.QWidget):
             self.update()
 
     def mouseReleaseEvent(self, event):
+        if self._dragging_vp:
+            self._dragging_vp = 0
+            self.setCursor(QtCore.Qt.ArrowCursor)
+            self.update()
+            return
         if self._rotating_view:
             self._rotating_view = False
             self.setCursor(QtCore.Qt.OpenHandCursor if self._r_key_down else QtCore.Qt.ArrowCursor)
@@ -621,12 +752,25 @@ class MRCanvasView(QtWidgets.QWidget):
                     self.strokeFinished.emit()
             return
 
+        # Shift Straight-Line Assist (hold Shift + drag with any brush to snap a crisp straight line)
+        if (modifiers & QtCore.Qt.ShiftModifier) and self.current_tool in (
+            "pencil", "gpen", "eraser", "cel", "tone", "airbrush", "blender"
+        ):
+            self._shift_line_active = True
+            self._shift_line_p0 = QtCore.QPointF(dpos)
+            self._shift_line_p1 = QtCore.QPointF(dpos)
+            self._stroke_layer = lyr
+            self.update()
+            return
+
         # Brush stroke start
         self.document.push_undo()
         self._drawing = True
         self._stroke_layer = lyr
         self._sel_pre_stroke_img = lyr.image.copy() if self.has_selection() else None
         self._stroke_dist = 0.0
+        self._stroke_start_pt = QtCore.QPointF(dpos)
+        self._persp_locked_dir = None
         self._stab_pos = QtCore.QPointF(dpos)
         self._raw_target_pos = QtCore.QPointF(dpos)
         self._prev_pt = QtCore.QPointF(dpos)
@@ -723,6 +867,11 @@ class MRCanvasView(QtWidgets.QWidget):
                 self.document.recomposite_rect(dirty_total)
 
     def _handle_pointer_move(self, dpos, pressure):
+        if self._shift_line_active:
+            self._shift_line_p1 = QtCore.QPointF(dpos)
+            self.update()
+            return
+
         if self._sel_dragging:
             if not self.select_lasso_mode:
                 self._sel_cur_rect = QtCore.QRectF(self._sel_start_pt, dpos)
@@ -749,8 +898,10 @@ class MRCanvasView(QtWidgets.QWidget):
                 self.update()
             return
 
+        if self.persp_mode in ("1pt", "2pt"):
+            dpos = self._snap_to_perspective(dpos)
         self._raw_target_pos = QtCore.QPointF(dpos)
-        alpha = self._stabilizer_alpha()
+        alpha = 1.0 if self.persp_mode in ("1pt", "2pt") else self._stabilizer_alpha()
         new_pos = QtCore.QPointF(
             self._stab_pos.x() + (dpos.x() - self._stab_pos.x()) * alpha,
             self._stab_pos.y() + (dpos.y() - self._stab_pos.y()) * alpha,
@@ -766,6 +917,38 @@ class MRCanvasView(QtWidgets.QWidget):
         self._prev_press = pressure
 
     def _handle_pointer_release(self, dpos, end_pressure):
+        if self._shift_line_active:
+            self._shift_line_active = False
+            lyr = self._stroke_layer
+            p0 = QtCore.QPointF(self._shift_line_p0)
+            p1 = QtCore.QPointF(dpos)
+            self._stroke_layer = None
+            if lyr is not None and math.hypot(p1.x() - p0.x(), p1.y() - p0.y()) >= 1.5:
+                self.document.push_undo()
+                pre_img = lyr.image.copy() if self.has_selection() else None
+                smudge = {"color": None} if self.current_tool == "blender" else None
+                dirty = QtCore.QRect()
+                steps = max(2, int(math.ceil(math.hypot(p1.x() - p0.x(), p1.y() - p0.y()) / 8.0)))
+                last = p0
+                for k in range(1, steps + 1):
+                    t = k / steps
+                    cur = QtCore.QPointF(p0.x() + (p1.x() - p0.x()) * t, p0.y() + (p1.y() - p0.y()) * t)
+                    for sp0, sp1 in self._symmetry_segment_pairs(last, cur):
+                        d = self.brush_engine.stamp_segment(
+                            self.current_tool, lyr.image, sp0, sp1, 0.85, 0.85,
+                            self.brush_size, self.brush_opacity, self.fg_color,
+                            alpha_locked=lyr.alpha_locked, smudge_state=smudge,
+                        )
+                        dirty = d if dirty.isEmpty() else dirty.united(d)
+                    last = cur
+                if pre_img is not None and not dirty.isEmpty():
+                    self._apply_selection_clip_restore(lyr.image, pre_img, dirty)
+                if not dirty.isEmpty():
+                    self.document.recomposite_rect(dirty)
+                    self.strokeFinished.emit()
+            self.update()
+            return
+
         if self._sel_dragging:
             self._sel_dragging = False
             path = QtGui.QPainterPath()
@@ -821,6 +1004,8 @@ class MRCanvasView(QtWidgets.QWidget):
             return
 
         # Smoothly catch up stabilizer tail to final cursor release point
+        if self.persp_mode in ("1pt", "2pt"):
+            dpos = self._snap_to_perspective(dpos)
         self._stamp_quadratic_bezier(self._prev_mid, self._prev_pt, dpos, self._prev_press, end_pressure)
 
         # Commit Cel-Shade / Halftone stroke buffer cleanly onto active layer

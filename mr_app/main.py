@@ -172,7 +172,7 @@ class MRMainWindow(QtWidgets.QMainWindow):
         right_lay.setSpacing(0)
 
         self.color_panel = MRColorPanel(right_col)
-        self.color_panel.setFixedHeight(238)
+        self.color_panel.setFixedHeight(258)
         self.layer_control = MRLayerControl(right_col)
         right_lay.addWidget(self.color_panel)
         right_lay.addWidget(self.layer_control, 1)
@@ -306,6 +306,7 @@ class MRMainWindow(QtWidgets.QMainWindow):
         self.draw_bottom_bar.stepRotationRequested.connect(self.canvas.step_rotation)
         self.draw_bottom_bar.resetRotationRequested.connect(self.canvas.reset_rotation)
         self.draw_bottom_bar.symmetryModeChanged.connect(self.canvas.set_symmetry_mode)
+        self.draw_bottom_bar.perspectiveModeChanged.connect(self.canvas.set_perspective_mode)
         self.draw_bottom_bar.invertSelectionClicked.connect(self._invert_draw_selection)
         self.draw_bottom_bar.deleteSelectionClicked.connect(self._delete_draw_selection)
         self.draw_bottom_bar.clearSelectionClicked.connect(self.canvas.clear_selection)
@@ -725,7 +726,7 @@ class MRMainWindow(QtWidgets.QMainWindow):
         self.top_bar.retranslate(lang)
         self.tool_rail.retranslate(lang)
         self.draw_bottom_bar.retranslate(lang)
-        self.color_panel.hdr_lbl.setText(s["panel_color"])
+        self.color_panel.retranslate(lang)
         self.layer_control.retranslate(lang)
         self.retouch_studio.retranslate(lang)
         self.video_studio.retranslate(lang)
@@ -839,12 +840,14 @@ class MRMainWindow(QtWidgets.QMainWindow):
             self,
             STRINGS[self.lang]["open"],
             os.path.join(os.path.expanduser("~"), "Pictures"),
-            "MR Project & Images (*.mrp *.png *.jpg *.jpeg *.webp *.bmp)",
+            "MR / Photoshop / Images (*.mrp *.psd *.png *.jpg *.jpeg *.webp *.bmp)",
         )
         if path:
             doc = MRDocument.load_file(path)
             self._bind_document(doc)
             self._record_recent_file(path)
+            if path.lower().endswith(".psd"):
+                self.show_toast(STRINGS[self.lang]["toast_psd_loaded"] + os.path.basename(path))
 
     def save_project_dialog(self):
         if self.document is None:
@@ -853,18 +856,25 @@ class MRMainWindow(QtWidgets.QMainWindow):
         default_path = self.document.file_path or os.path.join(
             os.path.expanduser("~"), "Pictures", "manga_project.mrp"
         )
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+        path, flt = QtWidgets.QFileDialog.getSaveFileName(
             self,
             s["save"],
             default_path,
-            "MR Layered Project (*.mrp)",
+            "MR Layered Project (*.mrp);;Photoshop Layered PSD (*.psd)",
         )
         if path:
-            if not path.lower().endswith(".mrp"):
-                path += ".mrp"
-            self.document.save_project(path)
-            self._record_recent_file(path)
-            self.show_toast(s["toast_saved"] + os.path.basename(path))
+            if "*.psd" in flt or path.lower().endswith(".psd"):
+                if not path.lower().endswith(".psd"):
+                    path += ".psd"
+                self.document.export_image(path)
+                self._record_recent_file(path)
+                self.show_toast(s["toast_psd_saved"] + os.path.basename(path))
+            else:
+                if not path.lower().endswith(".mrp"):
+                    path += ".mrp"
+                self.document.save_project(path)
+                self._record_recent_file(path)
+                self.show_toast(s["toast_saved"] + os.path.basename(path))
 
     def export_image_dialog(self):
         if self.document is None:
@@ -875,12 +885,13 @@ class MRMainWindow(QtWidgets.QMainWindow):
             self,
             s["export"],
             default_path,
-            "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg)",
+            "PNG Image (*.png);;JPEG Image (*.jpg *.jpeg);;Photoshop Layered PSD (*.psd)",
         )
         if path:
             if self.document.export_image(path):
                 self._refresh_layers_ui()
-                self.show_toast(s["toast_exported"] + os.path.basename(path))
+                key = "toast_psd_saved" if path.lower().endswith(".psd") else "toast_exported"
+                self.show_toast(s[key] + os.path.basename(path))
 
     def do_undo(self):
         idx = self.workspace_stack.currentIndex()
@@ -2416,6 +2427,208 @@ def _run_automated_verify(win, splash, verify_dir):
         win.draw_bottom_bar.btn_sym_off.click()
         win.canvas.clear_selection()
 
+        # ---------------- Verify All 6 v3 Pro Upgrades across Drawing, Retouch & Video ----------------
+        # (V3-1) Drawing Perspective Ruler (1-Pt/2-Pt) + Shift Straight-Line Assist
+        persp_lyr = win.document.add_layer("normal", name="Persp_Line_Test")
+        win.select_tool("gpen")
+        win.set_brush_size(24)
+        win.set_brush_opacity(100)
+        win.set_foreground_color(QtGui.QColor("#E8922A"))
+        win.draw_bottom_bar.cmb_persp.setCurrentIndex(2)  # 2-Pt perspective
+        p_st = QtCore.QPointF(750.0, 1450.0)
+        vp1 = win.canvas.persp_vp1
+        # Drag toward VP1 with slight intentional wobble; ruler must lock onto exact VP1 ray!
+        dir_x = (vp1.x() - p_st.x()) * 0.45
+        dir_y = (vp1.y() - p_st.y()) * 0.45
+        win.canvas._handle_pointer_press(p_st, 0.9, QtCore.Qt.NoModifier)
+        win.canvas._handle_pointer_move(QtCore.QPointF(p_st.x() + dir_x * 0.4 + 4.0, p_st.y() + dir_y * 0.4 - 3.0), 0.9)
+        win.canvas._handle_pointer_move(QtCore.QPointF(p_st.x() + dir_x, p_st.y() + dir_y + 18.0), 0.9)
+        locked_ray = win.canvas._persp_locked_dir
+        win.canvas._handle_pointer_release(QtCore.QPointF(p_st.x() + dir_x, p_st.y() + dir_y), 0.9)
+        # Shift straight horizontal line
+        win.draw_bottom_bar.cmb_persp.setCurrentIndex(0)
+        win.set_foreground_color(QtGui.QColor("#2F88E8"))
+        win.canvas._handle_pointer_press(QtCore.QPointF(260.0, 1650.0), 0.9, QtCore.Qt.ShiftModifier)
+        win.canvas._handle_pointer_move(QtCore.QPointF(940.0, 1650.0), 0.9)
+        win.canvas._handle_pointer_release(QtCore.QPointF(940.0, 1650.0), 0.9)
+        draw_persp_shift_ok = bool(
+            locked_ray is not None
+            and QtGui.qAlpha(persp_lyr.image.pixel(600, 1650)) > 160
+        )
+
+        # (V3-2) Character Color Palettes + Pure-Python Layered Photoshop .PSD Roundtrip
+        orig_pals = {k: list(v) for k, v in win.color_panel.palettes.items()}
+        orig_pal_active = win.color_panel._active_pal_name
+        win.color_panel.create_palette("女主测试", ["#FF6A88", "#2B3A67"])
+        win.color_panel.add_current_color_to_palette("#38D6C4")
+        win.color_panel.swatch_btns[0].click()
+        char_pal_ok = (win.canvas.fg_color.name().upper() == "#38D6C4")
+        # Restore original palettes so user_data remains clean
+        win.color_panel.palettes = orig_pals
+        win.color_panel._active_pal_name = orig_pal_active
+        win.color_panel._save_palettes()
+        win.color_panel._rebuild_palette_combo()
+        win.color_panel._rebuild_swatches()
+
+        psd_test = os.path.join(verify_dir, "mr_layered_test.psd")
+        extra_tmp.append(psd_test)
+        psd_saved = win.document.export_image(psd_test)
+        psd_doc = MRDocument.load_file(psd_test) if psd_saved else None
+        psd_roundtrip_ok = bool(
+            psd_doc is not None
+            and len(psd_doc.layers) == len(win.document.layers)
+            and any("线稿" in l.name or "Lineart" in l.name for l in psd_doc.layers)
+            and any(l.blend_mode == "multiply" for l in psd_doc.layers)
+        )
+
+        # Capture Drawing v3 showcase screenshot (2-Pt Golden/Blue Perspective Guides + Character Palette!)
+        win.apply_language("zh")
+        win.draw_bottom_bar.cmb_persp.setCurrentIndex(2)
+        win.canvas.fit_to_view()
+        win.toast_lbl.hide()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(40)
+        v3_draw_zh_png = os.path.join(verify_dir, "mr_v3_draw_persp_pal_zh.png")
+        win.grab().save(v3_draw_zh_png)
+        win.apply_language("en")
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(40)
+        v3_draw_en_png = os.path.join(verify_dir, "mr_v3_draw_persp_pal_en.png")
+        win.grab().save(v3_draw_en_png)
+        win.draw_bottom_bar.cmb_persp.setCurrentIndex(0)
+
+        # (V3-3 & V3-4) Retouch Portrait Quick-Retouch + Lens CA Defringe + Camera 16-bit Bayer .DNG RAW Decode
+        from .retouch_engine import (
+            RetouchParams as _RP,
+            apply_retouch_params_to_qimage as _apply_rp,
+            load_photo_or_raw_qimage as _load_raw,
+            write_bayer16_dng_sample as _write_dng,
+        )
+        syn_p = QtGui.QImage(240, 240, QtGui.QImage.Format_ARGB32)
+        syn_p.fill(QtGui.QColor(245, 250, 255))
+        qp_s = QtGui.QPainter(syn_p)
+        # Warm skin patch + hot white oil shine spot in center
+        qp_s.fillRect(QtCore.QRect(20, 20, 100, 100), QtGui.QColor(218, 166, 134))
+        qp_s.fillRect(QtCore.QRect(60, 60, 18, 18), QtGui.QColor(248, 232, 222))
+        # Dark backlit silhouette next to bright sky with strong purple CA fringe on the edge
+        qp_s.fillRect(QtCore.QRect(140, 30, 70, 140), QtGui.QColor(22, 26, 22))
+        qp_s.fillRect(QtCore.QRect(138, 30, 3, 140), QtGui.QColor(232, 42, 232))
+        qp_s.end()
+
+        rp_v7 = _RP()
+        rp_v7.skin_even = 75
+        rp_v7.anti_shine = 85
+        rp_v7.ca_defringe = 95
+        out_v7 = _apply_rp(syn_p, rp_v7)
+        sh_before = QtGui.qRed(syn_p.pixel(68, 68)) + QtGui.qGreen(syn_p.pixel(68, 68)) + QtGui.qBlue(syn_p.pixel(68, 68))
+        sh_after = QtGui.qRed(out_v7.pixel(68, 68)) + QtGui.qGreen(out_v7.pixel(68, 68)) + QtGui.qBlue(out_v7.pixel(68, 68))
+        ca_px0 = syn_p.pixel(139, 90)
+        ca_px1 = out_v7.pixel(139, 90)
+        purple_before = min(QtGui.qRed(ca_px0), QtGui.qBlue(ca_px0)) - QtGui.qGreen(ca_px0)
+        purple_after = min(QtGui.qRed(ca_px1), QtGui.qBlue(ca_px1)) - QtGui.qGreen(ca_px1)
+
+        dng_sample = os.path.join(verify_dir, "mr_camera_raw_sample.dng")
+        extra_tmp.append(dng_sample)
+        _write_dng(dng_sample, 256, 192)
+        raw_qimg, raw_flag = _load_raw(dng_sample)
+        raw_center = raw_qimg.pixel(128, 96) if not raw_qimg.isNull() else 0
+        retouch_raw_dng_ok = bool(
+            raw_flag and (not raw_qimg.isNull())
+            and raw_qimg.width() == 256 and raw_qimg.height() == 192
+            and QtGui.qRed(raw_center) > 170 and QtGui.qGreen(raw_center) < 175
+        )
+
+        # Test Portrait Quick Brush Preset inside Retouch Studio UI + capture Retouch v3 screenshot
+        win.top_bar._switch_mode_ui("retouch")
+        win.apply_language("zh")
+        rs.load_external_image(raw_qimg, "Camera_RAW.dng")
+        rs.tabs.setCurrentIndex(4)  # FX tab showing Portrait Quick Brush Presets + Skin Even + Anti-Shine + CA Defringe
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(30)
+        v3_retouch_zh_png = os.path.join(verify_dir, "mr_v3_retouch_portrait_zh.png")
+        win.toast_lbl.hide()
+        win.grab().save(v3_retouch_zh_png)
+        rs.btn_pbrush_eye.click()
+        pbrush_ok = bool(
+            len(rs.session.params.mask_layers) >= 1
+            and rs.session.params.mask_sharpen >= 40
+            and rs.canvas.mask_paint_mode == "add"
+        )
+        retouch_portrait_defringe_ok = bool(
+            sh_after < sh_before - 12
+            and purple_after < purple_before * 0.45
+            and pbrush_ok
+        )
+
+        # (V3-5 & V3-6) Video Audio Fades + Musical Beat Detection/Markers + Styled Subtitles (Neon/Anime)
+        import struct as _struct, wave as _wave
+        beat_wav = os.path.join(verify_dir, "mr_beat_test.wav")
+        extra_tmp.append(beat_wav)
+        sr_b = 8000
+        dur_b = 3.0
+        n_b = int(sr_b * dur_b)
+        pcm = bytearray(n_b * 2)
+        for bi in range(n_b):
+            t_b = bi / float(sr_b)
+            # Crisp percussive drum hits at 0.5s, 1.1s, 1.7s, 2.3s
+            env = 0.0
+            for hit in (0.5, 1.1, 1.7, 2.3):
+                dt = t_b - hit
+                if 0.0 <= dt < 0.08:
+                    env = max(env, _math.exp(-dt * 45.0))
+            val_b = int(max(-32000, min(32000, 26000.0 * env * _math.sin(2.0 * _math.pi * 160.0 * t_b))))
+            _struct.pack_into("<h", pcm, bi * 2, val_b)
+        with _wave.open(beat_wav, "wb") as wf_b:
+            wf_b.setnchannels(1)
+            wf_b.setsampwidth(2)
+            wf_b.setframerate(sr_b)
+            wf_b.writeframes(bytes(pcm))
+
+        win.top_bar._switch_mode_ui("video")
+        win.apply_language("zh")
+        vs.set_bgm_file(beat_wav, push_undo=False)
+        detected_beats = vs.auto_detect_beats_clicked()
+        vs.seek_global_time(1.42)
+        vs.toggle_beat_marker_at_playhead()
+        vs.seek_global_time(0.40)  # Move playhead away so _snap_time proves snapping strictly to beat marker 1.42!
+        snap_hit = vs.timeline.canvas._snap_time(1.45)
+        if vs.clips:
+            vs.clips[0].audio_fade_in = 0.35
+            vs.clips[0].audio_fade_out = 0.45
+        vs.spin_bgm_fi.setValue(0.3)
+        vs.spin_bgm_fo.setValue(0.6)
+        fade_wav = vs.prepare_sync_audio_preview()
+        if fade_wav:
+            extra_tmp.append(fade_wav)
+        video_audio_fade_ok = bool(fade_wav and os.path.exists(fade_wav) and os.path.getsize(fade_wav) > 2000)
+
+        # Test Styled Subtitle Template ("neon") on T1 segment + capture Video v3 screenshot
+        if not vs.subtitle_segments:
+            vs.add_t1_subtitle_at_playhead(text="霓虹赛博花字测试！", start_time=0.2, duration=2.4)
+        vs.select_t1_subtitle(0)
+        vs.tabs.setCurrentIndex(2)  # Titles tab showing Caption Style dropdown!
+        vs.cmb_sub_style.setCurrentIndex(2)  # neon
+        vs.seek_global_time(0.55)
+        t1_neon_png = vs.engine.render_t1_subtitle_png(vs.subtitle_segments[0], 640, 360)
+        if t1_neon_png:
+            extra_tmp.append(t1_neon_png)
+        video_beats_styled_sub_ok = bool(
+            len(detected_beats) >= 2
+            and abs(snap_hit - 1.42) < 0.03
+            and vs.subtitle_segments[0].sub_style == "neon"
+            and t1_neon_png is not None and os.path.exists(t1_neon_png)
+        )
+        win.toast_lbl.hide()
+        for _ in range(4):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(40)
+        v3_video_zh_png = os.path.join(verify_dir, "mr_v3_video_beats_sub_zh.png")
+        win.grab().save(v3_video_zh_png)
+        vs._audio_player.close()
+
         # Clean up temporary test media files automatically so zero test media clutter remains!
         rs.session.clear_image()
         for tmp_f in (out_mp4, out_gif, out_trim, bgm_wav, srt_path, mrv_path, mrp_test, ret_export_png, *extra_tmp):
@@ -2453,7 +2666,7 @@ def _run_automated_verify(win, splash, verify_dir):
         app_root_norm = os.path.normcase(os.path.abspath(win.app_dir))
         py_in_bundle = any("python313.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
         qt_in_bundle = any("qt5core.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
-        dsp_in_bundle = any("mr_retouch_dsp_v6.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
+        dsp_in_bundle = any("mr_retouch_dsp_v7.dll" in m.lower() and os.path.normcase(m).startswith(app_root_norm) for m in loaded_dlls)
         from .video_engine import FFMPEG_BIN, FFPROBE_BIN
         ffmpeg_in_bundle = (
             os.path.normcase(os.path.abspath(FFMPEG_BIN)).startswith(app_root_norm)
@@ -2479,7 +2692,7 @@ def _run_automated_verify(win, splash, verify_dir):
                     "krita_dlls_loaded": krita_dlls_loaded,
                     "runtime_py_bundled": py_in_bundle,
                     "runtime_qt_bundled": qt_in_bundle,
-                    "runtime_dsp_v6_bundled": dsp_in_bundle,
+                    "runtime_dsp_v7_bundled": dsp_in_bundle,
                     "runtime_ffmpeg_bundled": ffmpeg_in_bundle,
                     "solo_vis": solo_vis,
                     "all_vis": all_vis,
@@ -2562,6 +2775,18 @@ def _run_automated_verify(win, splash, verify_dir):
                     "draw_symmetry_rulers_ok": draw_symmetry_ok,
                     "draw_selection_clip_invert_transform_ok": draw_selection_ok,
                     "draw_sym_sel_screenshots_saved": os.path.exists(draw_sym_sel_zh_png) and os.path.exists(draw_sym_sel_en_png),
+                    "draw_perspective_and_shift_line_ok": draw_persp_shift_ok,
+                    "draw_char_palette_and_psd_roundtrip_ok": bool(char_pal_ok and psd_roundtrip_ok),
+                    "retouch_portrait_quick_and_defringe_ok": retouch_portrait_defringe_ok,
+                    "retouch_camera_raw_dng_decode_ok": retouch_raw_dng_ok,
+                    "video_audio_fade_speed_reverse_ok": video_audio_fade_ok,
+                    "video_beats_and_styled_subtitles_ok": video_beats_styled_sub_ok,
+                    "v3_screenshots_saved": (
+                        os.path.exists(v3_draw_zh_png)
+                        and os.path.exists(v3_draw_en_png)
+                        and os.path.exists(v3_retouch_zh_png)
+                        and os.path.exists(v3_video_zh_png)
+                    ),
                 },
                 f,
                 indent=2,

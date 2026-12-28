@@ -1,5 +1,8 @@
+import json
 import math
+import os
 from PyQt5 import QtCore, QtGui, QtWidgets
+from .i18n import STRINGS
 
 
 class MRColorWheelWidget(QtWidgets.QWidget):
@@ -154,10 +157,11 @@ class MRColorPanel(QtWidgets.QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._lang = "zh"
         self.setStyleSheet("background-color: #1A1D24; border-left: 1px solid #101217;")
         lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(10, 7, 10, 8)
-        lay.setSpacing(5)
+        lay.setContentsMargins(10, 6, 10, 6)
+        lay.setSpacing(4)
 
         hdr_row = QtWidgets.QHBoxLayout()
         self.hdr_lbl = QtWidgets.QLabel("COLOR WHEEL")
@@ -175,27 +179,173 @@ class MRColorPanel(QtWidgets.QWidget):
         lay.addLayout(hdr_row)
 
         self.wheel = MRColorWheelWidget(self)
-        self.wheel.setFixedHeight(182)
+        self.wheel.setFixedHeight(170)
         self.wheel.colorChanged.connect(self._on_wheel_changed)
         lay.addWidget(self.wheel)
 
-        # Quick Manga & Skin/Shading Swatch Strip
-        sw_row = QtWidgets.QHBoxLayout()
-        sw_row.setSpacing(4)
+        # Character Palette Selector + Save Current Color + New Character Palette
+        pal_ctrl = QtWidgets.QHBoxLayout()
+        pal_ctrl.setSpacing(4)
+        self.cmb_palette = QtWidgets.QComboBox(self)
+        self.cmb_palette.setStyleSheet(
+            "QComboBox { background-color: #232732; color: #D7E1F2; border: 1px solid #323A4B; "
+            "border-radius: 3px; padding: 1px 5px; font-size: 10px; }"
+            "QComboBox::drop-down { border: none; width: 14px; }"
+            "QComboBox QAbstractItemView { background-color: #20242E; color: #E4ECF7; "
+            "selection-background-color: #29527A; }"
+        )
+        self.cmb_palette.currentIndexChanged.connect(self._on_palette_switched)
+
+        mini_btn_css = (
+            "QPushButton { background-color: #252B37; color: #C9D6EA; border: 1px solid #364054; "
+            "border-radius: 3px; padding: 1px 6px; font-size: 9px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #303A4D; color: #FFFFFF; border-color: #539BF5; }"
+        )
+        self.btn_add_swatch = QtWidgets.QPushButton("+ 存色")
+        self.btn_add_swatch.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_add_swatch.setStyleSheet(mini_btn_css)
+        self.btn_add_swatch.clicked.connect(lambda: self.add_current_color_to_palette())
+
+        self.btn_new_pal = QtWidgets.QPushButton("+ 新色卡")
+        self.btn_new_pal.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_new_pal.setStyleSheet(mini_btn_css)
+        self.btn_new_pal.clicked.connect(self.prompt_new_palette)
+
+        pal_ctrl.addWidget(self.cmb_palette, 1)
+        pal_ctrl.addWidget(self.btn_add_swatch)
+        pal_ctrl.addWidget(self.btn_new_pal)
+        lay.addLayout(pal_ctrl)
+
+        # Character Swatch Strip (8 slots; click to pick, right-click to remove)
+        self.sw_row = QtWidgets.QHBoxLayout()
+        self.sw_row.setSpacing(4)
         self.swatch_btns = []
-        for hex_col in self.DEFAULT_SWATCHES:
+        lay.addLayout(self.sw_row)
+
+        self.palettes = self._load_palettes()
+        self._active_pal_name = next(iter(self.palettes.keys()))
+        self._rebuild_palette_combo()
+        self._rebuild_swatches()
+
+    def _palettes_file(self):
+        app_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        udir = os.path.join(app_root, "user_data")
+        try:
+            os.makedirs(udir, exist_ok=True)
+            return os.path.join(udir, "mr_char_palettes.json")
+        except OSError:
+            return os.path.join(os.path.expanduser("~"), ".mr_char_palettes.json")
+
+    def _load_palettes(self):
+        default_data = {
+            "默认漫画 / Default": list(self.DEFAULT_SWATCHES),
+            "日漫少女 / Anime Girl": [
+                "#241C2B", "#FFE4D6", "#F2B6A0", "#D97585",
+                "#5D7CE6", "#9DB8FF", "#FFE184", "#FFFFFF",
+            ],
+        }
+        p = self._palettes_file()
+        if os.path.exists(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict) and loaded:
+                    return {str(k): [str(c) for c in v[:8]] for k, v in loaded.items() if isinstance(v, list)}
+            except Exception:
+                pass
+        return default_data
+
+    def _save_palettes(self):
+        try:
+            with open(self._palettes_file(), "w", encoding="utf-8") as f:
+                json.dump(self.palettes, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+
+    def _rebuild_palette_combo(self):
+        self.cmb_palette.blockSignals(True)
+        self.cmb_palette.clear()
+        for name in self.palettes.keys():
+            self.cmb_palette.addItem(name, name)
+        idx = self.cmb_palette.findData(self._active_pal_name)
+        self.cmb_palette.setCurrentIndex(max(0, idx))
+        self.cmb_palette.blockSignals(False)
+
+    def _on_palette_switched(self, idx):
+        name = self.cmb_palette.itemData(idx)
+        if name and name in self.palettes:
+            self._active_pal_name = name
+            self._rebuild_swatches()
+
+    def _rebuild_swatches(self):
+        while self.sw_row.count():
+            it = self.sw_row.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.hide()
+                w.setParent(None)
+                w.deleteLater()
+        self.swatch_btns = []
+        colors = self.palettes.get(self._active_pal_name, list(self.DEFAULT_SWATCHES))
+        tip = STRINGS.get(self._lang, STRINGS["en"]).get("char_pal_tip", "")
+        for idx, hex_col in enumerate(colors[:8]):
             b = QtWidgets.QToolButton(self)
-            b.setFixedSize(24, 18)
+            b.setFixedSize(26, 18)
             b.setCursor(QtCore.Qt.PointingHandCursor)
             b.setProperty("hex_col", hex_col)
+            b.setToolTip(f"{hex_col} — {tip}")
             b.setStyleSheet(
-                f"QToolButton {{ background-color: {hex_col}; border: 1px solid #394254; border-radius: 3px; }}"
+                f"QToolButton {{ background-color: {hex_col}; border: 1px solid #3D475B; border-radius: 3px; }}"
                 f"QToolButton:hover {{ border: 1px solid #8CC4FF; }}"
             )
+            b.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+            b.customContextMenuRequested.connect(lambda _pos, i=idx: self.remove_swatch_at(i))
             b.clicked.connect(lambda _=False, btn=b: self._pick_swatch(btn))
             self.swatch_btns.append(b)
-            sw_row.addWidget(b)
-        lay.addLayout(sw_row)
+            self.sw_row.addWidget(b)
+        self.sw_row.addStretch(1)
+
+    def create_palette(self, name, colors=None):
+        clean = (name or "").strip()[:24]
+        if not clean:
+            return False
+        self.palettes[clean] = list(colors[:8]) if colors else [self.hex_lbl.text()]
+        self._active_pal_name = clean
+        self._save_palettes()
+        self._rebuild_palette_combo()
+        self._rebuild_swatches()
+        return True
+
+    def prompt_new_palette(self):
+        s = STRINGS[self._lang]
+        name, ok = QtWidgets.QInputDialog.getText(self, s["char_pal_new_title"], s["char_pal_new_prompt"])
+        if ok and name.strip():
+            self.create_palette(name.strip(), [self.hex_lbl.text()])
+
+    def add_current_color_to_palette(self, hex_col=None):
+        col = (hex_col or self.hex_lbl.text()).upper()
+        lst = self.palettes.setdefault(self._active_pal_name, [])
+        if col in lst:
+            lst.remove(col)
+        lst.insert(0, col)
+        del lst[8:]
+        self._save_palettes()
+        self._rebuild_swatches()
+
+    def remove_swatch_at(self, idx):
+        lst = self.palettes.get(self._active_pal_name, [])
+        if 0 <= idx < len(lst) and len(lst) > 1:
+            lst.pop(idx)
+            self._save_palettes()
+            self._rebuild_swatches()
+
+    def retranslate(self, lang):
+        self._lang = lang
+        s = STRINGS[lang]
+        self.hdr_lbl.setText(s["panel_color"])
+        self.btn_add_swatch.setText(s["char_pal_add"])
+        self.btn_new_pal.setText(s["char_pal_new"])
+        self._rebuild_swatches()
 
     def _pick_swatch(self, btn):
         c = QtGui.QColor(btn.property("hex_col"))

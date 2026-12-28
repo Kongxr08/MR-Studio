@@ -890,10 +890,42 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
         self.tabs.addTab(page, "HSL")
 
     def _build_tab_beauty_fx(self):
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
         page = QtWidgets.QWidget()
+        page.setStyleSheet("background: transparent;")
         lay = QtWidgets.QVBoxLayout(page)
-        lay.setContentsMargins(9, 9, 9, 9)
-        lay.setSpacing(7)
+        lay.setContentsMargins(9, 8, 9, 8)
+        lay.setSpacing(6)
+
+        self.lbl_portrait_hdr = self._make_sec_label("PORTRAIT QUICK BRUSH PRESETS")
+        lay.addWidget(self.lbl_portrait_hdr)
+
+        pb_row = QtWidgets.QHBoxLayout()
+        pb_row.setSpacing(4)
+        pb_css = (
+            "QPushButton { background-color: #213049; color: #E4F0FF; border: 1px solid #3A5A8C; "
+            "border-radius: 5px; padding: 5px 3px; font-size: 9px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #2B4268; color: #FFFFFF; border-color: #5DAEFF; }"
+        )
+        self.btn_pbrush_eye = QtWidgets.QPushButton("👁 眼神光提亮")
+        self.btn_pbrush_teeth = QtWidgets.QPushButton("🦷 牙齿美白")
+        self.btn_pbrush_matte = QtWidgets.QPushButton("✨ 去油光/去眼袋")
+        for btn, pid in (
+            (self.btn_pbrush_eye, "eye"),
+            (self.btn_pbrush_teeth, "teeth"),
+            (self.btn_pbrush_matte, "matte"),
+        ):
+            btn.setCursor(QtCore.Qt.PointingHandCursor)
+            btn.setStyleSheet(pb_css)
+            btn.clicked.connect(lambda _=False, k=pid: self.activate_portrait_brush_preset(k))
+            pb_row.addWidget(btn, 1)
+        lay.addLayout(pb_row)
+
+        lay.addWidget(self._make_hline())
 
         self.lbl_beauty_hdr = self._make_sec_label("SKIN BEAUTY, CLARITY & FILM FX")
         lay.addWidget(self.lbl_beauty_hdr)
@@ -901,6 +933,9 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
         self._fx_sliders = {}
         fx_specs = [
             ("skin_smooth", 0,    100, 0),
+            ("skin_even",   0,    100, 0),
+            ("anti_shine",  0,    100, 0),
+            ("ca_defringe", 0,    100, 0),
             ("clarity",     -100, 100, 0),
             ("dehaze",      -100, 100, 0),
             ("sharpen",     0,    100, 0),
@@ -913,7 +948,8 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
             self._fx_sliders[attr] = (lbl, sld, v_lbl)
 
         lay.addStretch(1)
-        self.tabs.addTab(page, "FX")
+        scroll.setWidget(page)
+        self.tabs.addTab(scroll, "FX")
 
     def _build_tab_cutout_mask(self):
         scroll = QtWidgets.QScrollArea()
@@ -1651,12 +1687,12 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
             self.mask_list.setCurrentRow(p.active_mask_idx)
         self.mask_list.blockSignals(False)
 
-    def add_local_mask_layer_clicked(self, mask_type=5):
+    def add_local_mask_layer_clicked(self, mask_type=5, name=""):
         self.session.push_undo(include_pixels=False, include_mask=True)
         p = self.session.params
         p.sync_active_layer_from_params(brush_mask_img=self.session.brush_mask_img)
         sz = self.session.base_image.size() if self.session.has_image() else None
-        lyr = p.add_mask_layer(mask_type=int(mask_type), name="", img_size=sz)
+        lyr = p.add_mask_layer(mask_type=int(mask_type), name=name, img_size=sz)
         self.session.brush_mask_img = lyr.brush_mask_img
         if int(mask_type) == 5:
             p.mask_show_overlay = True
@@ -1730,11 +1766,39 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
         self.session.clear_image()
         self._sync_inspector_from_params()
 
+    def activate_portrait_brush_preset(self, preset_key):
+        """Creates a dedicated non-destructive hand-painted Brush Mask layer pre-tuned for Eye Sparkle,
+        Teeth Whitening, or Anti-Shine / Under-Eye Softening and immediately activates Brush Mask painting."""
+        s = STRINGS[self.lang]
+        if not self.session.has_image():
+            self.toastRequested.emit(s["toast_ret_empty"])
+            return
+        specs = {
+            "eye":   (s["ret_pbrush_eye"],   {"mask_exp": 0.42, "mask_cont": 22, "mask_sat": 12,  "mask_temp": -6,  "mask_clarity": 38, "mask_sharpen": 52, "mask_blur": 0}),
+            "teeth": (s["ret_pbrush_teeth"], {"mask_exp": 0.34, "mask_cont": 6,  "mask_sat": -46, "mask_temp": -24, "mask_clarity": 10, "mask_sharpen": 12, "mask_blur": 0}),
+            "matte": (s["ret_pbrush_matte"], {"mask_exp": 0.26, "mask_cont": -18,"mask_sat": -10, "mask_temp": 4,   "mask_clarity": -28,"mask_sharpen": 0,  "mask_blur": 14}),
+        }
+        title, cfg = specs.get(preset_key, specs["eye"])
+        lyr = self.add_local_mask_layer_clicked(mask_type=5, name=title)
+        if lyr is None:
+            return
+        p = self.session.params
+        for k, v in cfg.items():
+            setattr(p, k, v)
+        p.sync_active_layer_from_params(brush_mask_img=self.session.brush_mask_img)
+        self.tabs.setCurrentIndex(self.MASK_TAB_INDEX)
+        self._sync_inspector_from_params()
+        self.session.develop(fast_preview=False)
+        self.toastRequested.emit(s["toast_pbrush_ready"] + title)
+
     def _on_file_dropped(self, path):
         if path and os.path.exists(path):
-            qimg = QtGui.QImage(path)
+            from .retouch_engine import load_photo_or_raw_qimage
+            qimg, is_raw = load_photo_or_raw_qimage(path)
             if not qimg.isNull():
                 self.load_external_image(qimg, os.path.basename(path))
+                if is_raw:
+                    self.toastRequested.emit(STRINGS[self.lang]["toast_raw_loaded"] + os.path.basename(path))
 
     def load_external_image(self, qimg, source_label="Canvas"):
         if self.session.load_qimage(qimg, reset_history=False):
@@ -1748,12 +1812,15 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
             self,
             s["ret_open_photo"],
             os.path.join(os.path.expanduser("~"), "Pictures"),
-            "Photos & Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)",
+            "Photos & Camera RAW (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff *.dng *.cr2 *.nef *.arw *.orf *.raf *.rw2)",
         )
         if path and os.path.exists(path):
-            qimg = QtGui.QImage(path)
+            from .retouch_engine import load_photo_or_raw_qimage
+            qimg, is_raw = load_photo_or_raw_qimage(path)
             if not qimg.isNull():
                 self.load_external_image(qimg, os.path.basename(path))
+                if is_raw:
+                    self.toastRequested.emit(s["toast_raw_loaded"] + os.path.basename(path))
 
     def export_photo_dialog(self):
         s = STRINGS[self.lang]
@@ -2329,9 +2396,16 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
         self.lbl_hsl_lum.setText(s["ret_hsl_lum"])
         self.btn_hsl_reset.setText(s["ret_hsl_reset"])
 
+        self.lbl_portrait_hdr.setText(s["ret_portrait_hdr"])
+        self.btn_pbrush_eye.setText(s["ret_pbrush_eye"])
+        self.btn_pbrush_teeth.setText(s["ret_pbrush_teeth"])
+        self.btn_pbrush_matte.setText(s["ret_pbrush_matte"])
         self.lbl_beauty_hdr.setText(s["ret_beauty_hdr"])
         fx_label_map = {
             "skin_smooth": "ret_skin",
+            "skin_even": "ret_skin_even",
+            "anti_shine": "ret_anti_shine",
+            "ca_defringe": "ret_ca_defringe",
             "clarity": "ret_clarity",
             "dehaze": "ret_dehaze",
             "sharpen": "ret_sharpen",

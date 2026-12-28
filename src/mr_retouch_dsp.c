@@ -2180,3 +2180,290 @@ MR_EXPORT int mr_inpaint_object_removal(
     free(fnext);
     return 1;
 }
+
+/* ============================================================================
+ * v7 Native C Kernel 1: Portrait Skin Tone Evening, Anti-Shine & Lens CA Defringe
+ * ============================================================================ */
+MR_EXPORT int mr_apply_portrait_and_defringe(
+    const uint8_t* src_bits,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    float skin_even_01,
+    float anti_shine_01,
+    float ca_defringe_01
+) {
+    if (!src_bits || !dst_bits || width <= 2 || height <= 2) return 0;
+    size_t total_bytes = (size_t)height * (size_t)stride;
+    uint8_t* work = (uint8_t*)malloc(total_bytes);
+    if (!work) return 0;
+    memcpy(work, src_bits, total_bytes);
+
+    int do_skin = (skin_even_01 > 0.005f || anti_shine_01 > 0.005f);
+    int do_ca   = (ca_defringe_01 > 0.005f);
+
+    if (do_skin) {
+        for (int y = 0; y < height; y++) {
+            const uint8_t* srow = src_bits + (size_t)y * stride;
+            uint8_t* drow = work + (size_t)y * stride;
+            for (int x = 0; x < width; x++) {
+                int o = x * 4;
+                float b = (float)srow[o] * (1.0f / 255.0f);
+                float g = (float)srow[o + 1] * (1.0f / 255.0f);
+                float r = (float)srow[o + 2] * (1.0f / 255.0f);
+                float h, s, l;
+                rgb_to_hsl(r, g, b, &h, &s, &l);
+
+                // Smooth skin hue mask: warm peach/tan/olive hues (3°..48°, wrap near 358°)
+                float h_dist = 100.0f;
+                if (h >= 0.0f && h <= 55.0f) h_dist = fabsf(h - 22.0f);
+                else if (h >= 348.0f) h_dist = fabsf(360.0f - h + 22.0f);
+                float w_h = clamp01(1.0f - (h_dist - 14.0f) * (1.0f / 18.0f));
+                float w_s = clamp01((s - 0.06f) * 6.0f) * clamp01((0.76f - s) * 4.0f);
+                float w_l = clamp01((l - 0.18f) * 5.0f) * clamp01((0.97f - l) * 6.0f);
+                float skin_w = w_h * w_s * w_l;
+
+                // Anti-shine catches specular highlights on skin using HSV saturation (chroma/maxv),
+                // because HSL saturation inflates artificially near white (L -> 1.0)!
+                float shine_w = 0.0f;
+                if (anti_shine_01 > 0.005f && l > 0.72f && r >= b * 0.95f && r >= g * 0.93f) {
+                    float maxv_c = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                    float minv_c = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                    float hsv_s = (maxv_c - minv_c) / (maxv_c + 1e-5f);
+                    float w_hi = clamp01((l - 0.72f) * 4.5f);
+                    float w_lows = clamp01((0.38f - hsv_s) * 3.8f);
+                    shine_w = w_hi * w_lows * (0.40f + 0.60f * w_h);
+                }
+
+                if (skin_w < 0.02f && shine_w < 0.02f) continue;
+
+                // Sample sparse neighborhood (step 4, radius 12) for local matte skin chrominance reference
+                float sum_cr = 0.0f, sum_cg = 0.0f, sum_cb = 0.0f, wsum = 0.0f;
+                for (int dy = -12; dy <= 12; dy += 4) {
+                    int ny = y + dy;
+                    if (ny < 0) ny = 0; else if (ny >= height) ny = height - 1;
+                    const uint8_t* nrow = src_bits + (size_t)ny * stride;
+                    for (int dx = -12; dx <= 12; dx += 4) {
+                        int nx = x + dx;
+                        if (nx < 0) nx = 0; else if (nx >= width) nx = width - 1;
+                        int no = nx * 4;
+                        float nb = (float)nrow[no] * (1.0f / 255.0f);
+                        float ng = (float)nrow[no + 1] * (1.0f / 255.0f);
+                        float nr = (float)nrow[no + 2] * (1.0f / 255.0f);
+                        float nl = 0.2126f * nr + 0.7152f * ng + 0.0722f * nb;
+                        if (nr > nb && nl > 0.20f && nl < 0.86f) {
+                            float nw = 1.0f / (1.0f + fabsf(nl - l) * 5.0f);
+                            sum_cr += (nr - nl) * nw;
+                            sum_cg += (ng - nl) * nw;
+                            sum_cb += (nb - nl) * nw;
+                            wsum += nw;
+                        }
+                    }
+                }
+
+                float cur_l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                float out_r = r, out_g = g, out_b = b;
+
+                if (skin_even_01 > 0.005f && skin_w > 0.02f && wsum > 0.1f) {
+                    float avg_cr = sum_cr / wsum;
+                    float avg_cg = sum_cg / wsum;
+                    float avg_cb = sum_cb / wsum;
+                    float k = skin_even_01 * skin_w * 0.72f;
+                    // Blend chrominance smoothly toward local skin mean while keeping 100% of cur_l texture!
+                    float nr = cur_l + (r - cur_l) * (1.0f - k) + avg_cr * k;
+                    float ng = cur_l + (g - cur_l) * (1.0f - k) + avg_cg * k;
+                    float nb = cur_l + (b - cur_l) * (1.0f - k) + avg_cb * k;
+                    // Gently calm excess magenta/redness blotches inside skin
+                    float red_excess = nr - (ng * 1.18f + 0.04f);
+                    if (red_excess > 0.0f) {
+                        nr -= red_excess * k * 0.35f;
+                        ng += red_excess * k * 0.12f;
+                    }
+                    out_r = nr; out_g = ng; out_b = nb;
+                }
+
+                if (anti_shine_01 > 0.005f && shine_w > 0.02f) {
+                    float avg_cr = (wsum > 0.1f) ? (sum_cr / wsum) : 0.12f;
+                    float avg_cg = (wsum > 0.1f) ? (sum_cg / wsum) : -0.02f;
+                    float avg_cb = (wsum > 0.1f) ? (sum_cb / wsum) : -0.10f;
+                    float ks = anti_shine_01 * shine_w;
+                    // Roll off hot specular luminance and restore warm matte skin chroma
+                    float target_l = cur_l - (cur_l - 0.68f) * ks * 0.55f;
+                    float dr = (target_l + avg_cr * 1.12f) - out_r;
+                    float dg = (target_l + avg_cg * 1.12f) - out_g;
+                    float db = (target_l + avg_cb * 1.12f) - out_b;
+                    out_r += dr * ks * 0.75f;
+                    out_g += dg * ks * 0.75f;
+                    out_b += db * ks * 0.75f;
+                }
+
+                drow[o]     = clamp_u8(out_b * 255.0f);
+                drow[o + 1] = clamp_u8(out_g * 255.0f);
+                drow[o + 2] = clamp_u8(out_r * 255.0f);
+            }
+        }
+    }
+
+    if (do_ca) {
+        // Lens Chromatic Aberration (Purple/Magenta & Green Backlit Fringe) Killer
+        uint8_t* src_ca = work;
+        for (int y = 0; y < height; y++) {
+            const uint8_t* srow = src_ca + (size_t)y * stride;
+            uint8_t* drow = dst_bits + (size_t)y * stride;
+            for (int x = 0; x < width; x++) {
+                int o = x * 4;
+                float b = (float)srow[o] * (1.0f / 255.0f);
+                float g = (float)srow[o + 1] * (1.0f / 255.0f);
+                float r = (float)srow[o + 2] * (1.0f / 255.0f);
+                float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+
+                // Measure purple/magenta fringe (both R and B elevated above G) or green fringe (G above both R and B)
+                float min_rb = r < b ? r : b;
+                float max_rb = r > b ? r : b;
+                float purple_fringe = min_rb - g;
+                float green_fringe  = g - max_rb;
+
+                float fringe_amt = 0.0f;
+                if (purple_fringe > 0.055f) fringe_amt = purple_fringe;
+                else if (green_fringe > 0.065f) fringe_amt = green_fringe;
+
+                if (fringe_amt <= 0.0f) {
+                    drow[o] = srow[o]; drow[o + 1] = srow[o + 1];
+                    drow[o + 2] = srow[o + 2]; drow[o + 3] = srow[o + 3];
+                    continue;
+                }
+
+                // Check 5x5 local luminance contrast (CA fringes occur specifically along high-contrast backlit edges!)
+                float min_l = lum, max_l = lum;
+                for (int dy = -2; dy <= 2; dy += 2) {
+                    int ny = y + dy;
+                    if (ny < 0) ny = 0; else if (ny >= height) ny = height - 1;
+                    const uint8_t* nrow = src_ca + (size_t)ny * stride;
+                    for (int dx = -2; dx <= 2; dx += 2) {
+                        int nx = x + dx;
+                        if (nx < 0) nx = 0; else if (nx >= width) nx = width - 1;
+                        int no = nx * 4;
+                        float nl = (0.2126f * nrow[no + 2] + 0.7152f * nrow[no + 1] + 0.0722f * nrow[no]) * (1.0f / 255.0f);
+                        if (nl < min_l) min_l = nl;
+                        if (nl > max_l) max_l = nl;
+                    }
+                }
+                float contrast_edge = max_l - min_l;
+                float edge_w = clamp01((contrast_edge - 0.16f) * 3.8f);
+                float str = clamp01(ca_defringe_01 * edge_w * clamp01(fringe_amt * 5.0f));
+                if (str > 0.01f) {
+                    // Desaturate fringe cleanly toward neutral luminance (eliminates purple/green halo without dark ring)
+                    float nr = r * (1.0f - str) + lum * str;
+                    float ng = g * (1.0f - str) + lum * str;
+                    float nb = b * (1.0f - str) + lum * str;
+                    drow[o]     = clamp_u8(nb * 255.0f);
+                    drow[o + 1] = clamp_u8(ng * 255.0f);
+                    drow[o + 2] = clamp_u8(nr * 255.0f);
+                    drow[o + 3] = srow[o + 3];
+                } else {
+                    drow[o] = srow[o]; drow[o + 1] = srow[o + 1];
+                    drow[o + 2] = srow[o + 2]; drow[o + 3] = srow[o + 3];
+                }
+            }
+        }
+    } else {
+        memcpy(dst_bits, work, total_bytes);
+    }
+
+    free(work);
+    return 1;
+}
+
+/* ============================================================================
+ * v7 Native C Kernel 2: 16-bit Camera RAW Bayer CFA Bilinear Demosaic + sRGB Gamma
+ * bayer_pattern: 0=RGGB, 1=BGGR, 2=GRBG, 3=GBRG
+ * ============================================================================ */
+MR_EXPORT int mr_demosaic_bayer16(
+    const uint16_t* raw_u16,
+    uint8_t* dst_bgra,
+    int width,
+    int height,
+    int stride,
+    int bayer_pattern,
+    float black_level,
+    float white_level,
+    float wb_r,
+    float wb_g,
+    float wb_b
+) {
+    if (!raw_u16 || !dst_bgra || width < 4 || height < 4) return 0;
+    float span = white_level - black_level;
+    if (span < 1.0f) span = 65535.0f;
+    float inv_span = 1.0f / span;
+
+    // Color phase at (0,0): 0=R, 1=G_on_R_row, 2=G_on_B_row, 3=B
+    for (int y = 0; y < height; y++) {
+        uint8_t* drow = dst_bgra + (size_t)y * stride;
+        int y_m1 = y > 0 ? y - 1 : 1;
+        int y_p1 = y + 1 < height ? y + 1 : height - 2;
+        for (int x = 0; x < width; x++) {
+            int x_m1 = x > 0 ? x - 1 : 1;
+            int x_p1 = x + 1 < width ? x + 1 : width - 2;
+
+            int py = y & 1;
+            int px = x & 1;
+            // Determine pixel color class: 0=R, 1=Gr, 2=Gb, 3=B
+            int cls = 0;
+            if (bayer_pattern == 0) {        // RGGB
+                cls = (py == 0) ? (px == 0 ? 0 : 1) : (px == 0 ? 2 : 3);
+            } else if (bayer_pattern == 1) { // BGGR
+                cls = (py == 0) ? (px == 0 ? 3 : 2) : (px == 0 ? 1 : 0);
+            } else if (bayer_pattern == 2) { // GRBG
+                cls = (py == 0) ? (px == 0 ? 1 : 0) : (px == 0 ? 3 : 2);
+            } else {                         // GBRG
+                cls = (py == 0) ? (px == 0 ? 2 : 3) : (px == 0 ? 0 : 1);
+            }
+
+            float c0  = (float)raw_u16[(size_t)y * width + x];
+            float cL  = (float)raw_u16[(size_t)y * width + x_m1];
+            float cR  = (float)raw_u16[(size_t)y * width + x_p1];
+            float cU  = (float)raw_u16[(size_t)y_m1 * width + x];
+            float cD  = (float)raw_u16[(size_t)y_p1 * width + x];
+            float cUL = (float)raw_u16[(size_t)y_m1 * width + x_m1];
+            float cUR = (float)raw_u16[(size_t)y_m1 * width + x_p1];
+            float cDL = (float)raw_u16[(size_t)y_p1 * width + x_m1];
+            float cDR = (float)raw_u16[(size_t)y_p1 * width + x_p1];
+
+            float rv, gv, bv;
+            if (cls == 0) { // R site
+                rv = c0;
+                gv = 0.25f * (cL + cR + cU + cD);
+                bv = 0.25f * (cUL + cUR + cDL + cDR);
+            } else if (cls == 3) { // B site
+                bv = c0;
+                gv = 0.25f * (cL + cR + cU + cD);
+                rv = 0.25f * (cUL + cUR + cDL + cDR);
+            } else if (cls == 1) { // G on R row
+                gv = c0;
+                rv = 0.5f * (cL + cR);
+                bv = 0.5f * (cU + cD);
+            } else { // G on B row
+                gv = c0;
+                bv = 0.5f * (cL + cR);
+                rv = 0.5f * (cU + cD);
+            }
+
+            // Normalize, apply white balance, gentle highlight rolloff, and sRGB gamma
+            rv = clamp01((rv - black_level) * inv_span * wb_r);
+            gv = clamp01((gv - black_level) * inv_span * wb_g);
+            bv = clamp01((bv - black_level) * inv_span * wb_b);
+
+            rv = rv <= 0.0031308f ? (12.92f * rv) : (1.055f * powf(rv, 1.0f / 2.4f) - 0.055f);
+            gv = gv <= 0.0031308f ? (12.92f * gv) : (1.055f * powf(gv, 1.0f / 2.4f) - 0.055f);
+            bv = bv <= 0.0031308f ? (12.92f * bv) : (1.055f * powf(bv, 1.0f / 2.4f) - 0.055f);
+
+            int o = x * 4;
+            drow[o]     = clamp_u8(bv * 255.0f);
+            drow[o + 1] = clamp_u8(gv * 255.0f);
+            drow[o + 2] = clamp_u8(rv * 255.0f);
+            drow[o + 3] = 255;
+        }
+    }
+    return 1;
+}

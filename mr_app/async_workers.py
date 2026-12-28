@@ -110,6 +110,8 @@ class MRVideoExportThread(QtCore.QThread):
         audio_denoise,
         audio_loudnorm,
         subtitle_segments=None,
+        bgm_fade_in=0.0,
+        bgm_fade_out=1.2,
         parent=None,
     ):
         super().__init__(parent)
@@ -125,6 +127,8 @@ class MRVideoExportThread(QtCore.QThread):
         self.bitrate = bitrate
         self.bgm_path = bgm_path
         self.bgm_volume = bgm_volume
+        self.bgm_fade_in = float(bgm_fade_in)
+        self.bgm_fade_out = float(bgm_fade_out)
         self.audio_denoise = audio_denoise
         self.audio_loudnorm = audio_loudnorm
 
@@ -141,6 +145,8 @@ class MRVideoExportThread(QtCore.QThread):
                 bitrate=self.bitrate,
                 bgm_path=self.bgm_path,
                 bgm_volume=self.bgm_volume,
+                bgm_fade_in=self.bgm_fade_in,
+                bgm_fade_out=self.bgm_fade_out,
                 audio_denoise=self.audio_denoise,
                 audio_loudnorm=self.audio_loudnorm,
                 progress_cb=lambda pct: self.progressChanged.emit(int(pct)),
