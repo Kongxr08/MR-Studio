@@ -131,6 +131,16 @@ def make_tool_icon(tool_id, active=False):
         p.drawEllipse(QtCore.QRectF(3.5, 6.0, 9.5, 9.5))
         p.setPen(pen)
         p.drawEllipse(QtCore.QRectF(9.0, 6.0, 9.5, 9.5))
+    elif tool_id == "liquify":
+        w1 = QtGui.QPainterPath()
+        w1.moveTo(4.0, 8.0)
+        w1.cubicTo(8.0, 3.5, 13.5, 12.5, 18.0, 7.5)
+        p.drawPath(w1)
+        p.setPen(QtGui.QPen(accent, 1.8, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        w2 = QtGui.QPainterPath()
+        w2.moveTo(4.0, 14.5)
+        w2.cubicTo(8.5, 10.0, 13.5, 19.0, 18.0, 14.0)
+        p.drawPath(w2)
     elif tool_id == "picker":
         p.drawLine(QtCore.QPointF(5.0, 17.0), QtCore.QPointF(12.5, 9.5))
         p.drawLine(QtCore.QPointF(9.5, 6.5), QtCore.QPointF(15.5, 12.5))
@@ -206,6 +216,7 @@ class MRTopBar(QtWidgets.QFrame):
     openClicked = QtCore.pyqtSignal()
     saveClicked = QtCore.pyqtSignal()
     exportClicked = QtCore.pyqtSignal()
+    exportSliceClicked = QtCore.pyqtSignal()
     undoClicked = QtCore.pyqtSignal()
     redoClicked = QtCore.pyqtSignal()
     sizeChanged = QtCore.pyqtSignal(int)
@@ -285,7 +296,38 @@ class MRTopBar(QtWidgets.QFrame):
 
         self.btn_save = self._make_btn(self.saveClicked.emit)
         self.btn_export = self._make_btn(self.exportClicked.emit, primary=True)
-        for b in (self.btn_new, self.btn_open, self.btn_recent, self.btn_save, self.btn_export):
+        self.btn_export.setStyleSheet(
+            "QPushButton { background-color: #1F578F; color: #F5F8FF; "
+            "border: 1px solid #3994E6; border-top-left-radius: 5px; border-bottom-left-radius: 5px; "
+            "border-top-right-radius: 0px; border-bottom-right-radius: 0px; "
+            "padding: 4px 9px; font-size: 11px; font-weight: bold; }"
+            "QPushButton:hover { background-color: #286BB0; }"
+        )
+        self.btn_export_menu = QtWidgets.QToolButton()
+        self.btn_export_menu.setText("▾")
+        self.btn_export_menu.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.btn_export_menu.setCursor(QtCore.Qt.PointingHandCursor)
+        self.btn_export_menu.setStyleSheet(
+            "QToolButton { background-color: #1A4A7A; color: #EAF4FF; border: 1px solid #3994E6; "
+            "border-left: none; border-top-right-radius: 5px; border-bottom-right-radius: 5px; "
+            "padding: 4px 4px; font-size: 10px; font-weight: bold; }"
+            "QToolButton:hover { background-color: #286BB0; color: #FFFFFF; }"
+            "QToolButton::menu-indicator { image: none; width: 0px; }"
+        )
+        self.export_menu = QtWidgets.QMenu(self)
+        self.act_export_single = self.export_menu.addAction("Export Single...", self.exportClicked.emit)
+        self.act_export_slice = self.export_menu.addAction("✂ Slice Export...", self.exportSliceClicked.emit)
+        self.btn_export_menu.setMenu(self.export_menu)
+
+        exp_wrap = QtWidgets.QWidget(self.draw_controls_wrap)
+        exp_wrap.setStyleSheet("border: none;")
+        exp_lay = QtWidgets.QHBoxLayout(exp_wrap)
+        exp_lay.setContentsMargins(0, 0, 0, 0)
+        exp_lay.setSpacing(0)
+        exp_lay.addWidget(self.btn_export)
+        exp_lay.addWidget(self.btn_export_menu)
+
+        for b in (self.btn_new, self.btn_open, self.btn_recent, self.btn_save, exp_wrap):
             dlay.addWidget(b)
 
         dlay.addWidget(self._make_vsep())
@@ -540,6 +582,9 @@ class MRTopBar(QtWidgets.QFrame):
         self.btn_save.setToolTip(s["save_tip"])
         self.btn_export.setText(s["export"])
         self.btn_export.setToolTip(s["export_tip"])
+        self.btn_export_menu.setToolTip(s["menu_export_slice"])
+        self.act_export_single.setText(s["menu_export_single"])
+        self.act_export_slice.setText(s["menu_export_slice"])
         self.btn_undo.setText(f"↶ {s['undo']}")
         self.btn_redo.setText(f"↷ {s['redo']}")
         self.lbl_size_title.setText(s["size"])
@@ -578,6 +623,7 @@ class MRToolRail(QtWidgets.QFrame):
         ("render", "cel", "tool_cel", "tool_cel_tip"),
         ("render", "airbrush", "tool_airbrush", "tool_airbrush_tip"),
         ("render", "blender", "tool_blender", "tool_blender_tip"),
+        ("render", "liquify", "tool_liquify", "tool_liquify_tip"),
         ("render", "picker", "tool_picker", "tool_picker_tip"),
         ("render", "select", "tool_select", "tool_select_tip"),
         ("render", "transform", "tool_transform", "tool_transform_tip"),
@@ -619,8 +665,8 @@ class MRToolRail(QtWidgets.QFrame):
 
             btn = QtWidgets.QToolButton(self)
             btn.setToolButtonStyle(QtCore.Qt.ToolButtonTextUnderIcon)
-            btn.setIconSize(QtCore.QSize(18, 18))
-            btn.setFixedSize(75, 38)
+            btn.setIconSize(QtCore.QSize(17, 17))
+            btn.setFixedSize(75, 35)
             btn.setCursor(QtCore.Qt.PointingHandCursor)
             btn.clicked.connect(lambda _=False, t=tid: self.toolSelected.emit(t))
             self.buttons[tid] = btn
@@ -630,8 +676,8 @@ class MRToolRail(QtWidgets.QFrame):
         self.btn_manga_fx = QtWidgets.QToolButton(self)
         self.btn_manga_fx.setToolButtonStyle(QtCore.Qt.ToolButtonTextUnderIcon)
         self.btn_manga_fx.setIcon(make_tool_icon("manga_fx", active=False))
-        self.btn_manga_fx.setIconSize(QtCore.QSize(18, 18))
-        self.btn_manga_fx.setFixedSize(75, 38)
+        self.btn_manga_fx.setIconSize(QtCore.QSize(17, 17))
+        self.btn_manga_fx.setFixedSize(75, 35)
         self.btn_manga_fx.setCursor(QtCore.Qt.PointingHandCursor)
         self.btn_manga_fx.setStyleSheet(
             "QToolButton { background-color: #222536; color: #C5D2EC; "
@@ -748,6 +794,86 @@ class MRToolRail(QtWidgets.QFrame):
         self.btn_swap.setText(s["swap_color"])
 
 
+class MRLayerListWidget(QtWidgets.QListWidget):
+    """Custom layer list widget supporting smooth drag-to-reorder with a cyan drop indicator
+    without using Qt's destructive InternalMove on custom setItemWidget cards."""
+
+    layerRowDropped = QtCore.pyqtSignal(int, int)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._press_pos = None
+        self._drag_src_row = -1
+        self._drop_target_row = -1
+        self._dragging_row = False
+
+    def mousePressEvent(self, event):
+        if event.button() == QtCore.Qt.LeftButton and event.pos().x() >= 28:
+            idx = self.indexAt(event.pos())
+            if idx.isValid():
+                self._press_pos = QtCore.QPoint(event.pos())
+                self._drag_src_row = idx.row()
+                self._drop_target_row = idx.row()
+                self._dragging_row = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if (
+            self._press_pos is not None
+            and self._drag_src_row >= 0
+            and (event.buttons() & QtCore.Qt.LeftButton)
+        ):
+            if not self._dragging_row:
+                if (event.pos() - self._press_pos).manhattanLength() >= 8:
+                    self._dragging_row = True
+                    self.viewport().setCursor(QtCore.Qt.ClosedHandCursor)
+            if self._dragging_row:
+                n = self.count()
+                target = n - 1
+                for r in range(n):
+                    rect = self.visualItemRect(self.item(r))
+                    if event.pos().y() < rect.center().y():
+                        target = r
+                        break
+                # Keep bottom locked Paper row anchored at count()-1
+                if n > 1 and target >= n - 1:
+                    target = n - 2
+                self._drop_target_row = max(0, target)
+                self.viewport().update()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        was_drag = self._dragging_row
+        src = self._drag_src_row
+        dst = self._drop_target_row
+        self._press_pos = None
+        self._drag_src_row = -1
+        self._drop_target_row = -1
+        self._dragging_row = False
+        self.viewport().unsetCursor()
+        self.viewport().update()
+        super().mouseReleaseEvent(event)
+        if was_drag and src >= 0 and dst >= 0 and src != dst:
+            self.layerRowDropped.emit(src, dst)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._dragging_row and 0 <= self._drop_target_row < self.count():
+            it = self.item(self._drop_target_row)
+            r = self.visualItemRect(it)
+            y = r.top() if self._drop_target_row <= self._drag_src_row else r.bottom()
+            y = max(3, min(self.viewport().height() - 4, y))
+            p = QtGui.QPainter(self.viewport())
+            p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            p.setPen(QtGui.QPen(QtGui.QColor("#48B5FF"), 2.4))
+            p.drawLine(8, y, self.viewport().width() - 8, y)
+            p.setBrush(QtGui.QColor("#48B5FF"))
+            p.setPen(QtCore.Qt.NoPen)
+            p.drawEllipse(QtCore.QPointF(10.0, float(y)), 3.5, 3.5)
+            p.end()
+
+
 class MRLayerControl(QtWidgets.QFrame):
     addLayerRequested = QtCore.pyqtSignal(str)
     extractLineartClicked = QtCore.pyqtSignal()
@@ -757,6 +883,7 @@ class MRLayerControl(QtWidgets.QFrame):
     soloToggled = QtCore.pyqtSignal(bool)
     selectDisplayRow = QtCore.pyqtSignal(int)
     toggleVisDisplayRow = QtCore.pyqtSignal(int)
+    reorderDisplayRow = QtCore.pyqtSignal(int, int)
     blendModeChanged = QtCore.pyqtSignal(str)
     alphaLockToggled = QtCore.pyqtSignal(bool)
     clipAlphaToggled = QtCore.pyqtSignal(bool)
@@ -849,8 +976,8 @@ class MRLayerControl(QtWidgets.QFrame):
         crud_row.addWidget(self.btn_del)
         lay.addLayout(crud_row)
 
-        # 3. Scrollable Visual Layer Cards List
-        self.list_widget = QtWidgets.QListWidget()
+        # 3. Scrollable Visual Layer Cards List (supports direct drag-and-drop row reordering!)
+        self.list_widget = MRLayerListWidget()
         self.list_widget.setStyleSheet(
             "QListWidget { background-color: #13161C; border: 1px solid #282E3A; "
             "border-radius: 6px; padding: 3px; outline: none; }"
@@ -861,6 +988,7 @@ class MRLayerControl(QtWidgets.QFrame):
         )
         self.list_widget.currentRowChanged.connect(self._on_row_selected)
         self.list_widget.itemDoubleClicked.connect(lambda _: self.renameClicked.emit())
+        self.list_widget.layerRowDropped.connect(self.reorderDisplayRow.emit)
         lay.addWidget(self.list_widget, 1)
 
         # 4. Blend mode + Lock α + Clip α + Up/Down row
@@ -1124,31 +1252,57 @@ class MRNewCanvasDialog(QtWidgets.QDialog):
         ("preset_manga", 1500, 2100),
         ("preset_illust", 1800, 2400),
         ("preset_wide", 2400, 1600),
+        ("preset_xhs_34", 1620, 2160),
+        ("preset_webtoon", 1080, 3840),
+        ("preset_square", 2000, 2000),
     ]
 
     def __init__(self, lang="en", parent=None):
         super().__init__(parent)
         s = STRINGS[lang]
         self.setWindowTitle(s["dlg_new_title"])
-        self.setFixedWidth(360)
+        self.setFixedWidth(400)
         self.setStyleSheet(
             "QDialog { background-color: #1B1E26; color: #E5ECF6; }"
-            "QRadioButton { color: #DCE3F0; font-size: 12px; padding: 6px; }"
+            "QRadioButton { color: #DCE3F0; font-size: 12px; padding: 4px; }"
+            "QSpinBox { background-color: #12151C; color: #F0F5FF; border: 1px solid #354155; "
+            "border-radius: 4px; padding: 4px 6px; font-size: 11px; font-weight: bold; }"
             "QPushButton { background-color: #29303D; color: #E5ECF6; border: 1px solid #3A4456; "
             "border-radius: 5px; padding: 6px 14px; font-size: 11px; }"
             "QPushButton#primary { background-color: #1F578F; border-color: #4696E6; font-weight: bold; }"
         )
         lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(16, 16, 16, 16)
-        lay.setSpacing(10)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(7)
 
         self.radios = []
         for idx, (key, w, h) in enumerate(self.PRESETS):
             rb = QtWidgets.QRadioButton(s[key])
             if idx == 0:
                 rb.setChecked(True)
+            rb.toggled.connect(lambda checked, pw=w, ph=h: self._on_preset_toggled(checked, pw, ph))
             self.radios.append((rb, w, h))
             lay.addWidget(rb)
+
+        wh_row = QtWidgets.QHBoxLayout()
+        wh_row.setSpacing(6)
+        lbl_wh = QtWidgets.QLabel(s["dlg_new_custom_wh"])
+        lbl_wh.setStyleSheet("color: #9FB2CE; font-size: 11px; font-weight: bold;")
+        self.spin_w = QtWidgets.QSpinBox()
+        self.spin_w.setRange(128, 8192)
+        self.spin_w.setSingleStep(60)
+        self.spin_w.setValue(1500)
+        lbl_x = QtWidgets.QLabel("×")
+        lbl_x.setStyleSheet("color: #8CA0BE; font-size: 12px; font-weight: bold;")
+        self.spin_h = QtWidgets.QSpinBox()
+        self.spin_h.setRange(128, 8192)
+        self.spin_h.setSingleStep(60)
+        self.spin_h.setValue(2100)
+        wh_row.addWidget(lbl_wh)
+        wh_row.addWidget(self.spin_w, 1)
+        wh_row.addWidget(lbl_x)
+        wh_row.addWidget(self.spin_h, 1)
+        lay.addLayout(wh_row)
 
         btns = QtWidgets.QHBoxLayout()
         btns.addStretch(1)
@@ -1161,11 +1315,13 @@ class MRNewCanvasDialog(QtWidgets.QDialog):
         btns.addWidget(b_ok)
         lay.addLayout(btns)
 
+    def _on_preset_toggled(self, checked, w, h):
+        if checked:
+            self.spin_w.setValue(int(w))
+            self.spin_h.setValue(int(h))
+
     def selected_dimensions(self):
-        for rb, w, h in self.radios:
-            if rb.isChecked():
-                return w, h
-        return 1500, 2100
+        return int(self.spin_w.value()), int(self.spin_h.value())
 
 
 class MRMinimalSplash(QtWidgets.QWidget):
@@ -1555,12 +1711,12 @@ class MRShortcutsDialog(QtWidgets.QDialog):
         tabs = QtWidgets.QTabWidget(self)
         draw_rows = (
             [
-                ("1 / 2 (B) / 4 / 5 / 6", "铅笔 / G笔 / 赛璐璐 / 柔喷枪 / 晕染笔"),
+                ("1 / 2 (B) / 4 / 5 / 6 / Q", "铅笔 / G笔 / 赛璐璐 / 柔喷枪 / 晕染笔 / 原生 C 画布液化笔"),
                 ("长按 E (松手弹回) / 点按 E", "临时橡皮（松开自动切回原画笔） / 常驻橡皮"),
                 ("F (再按切换) / G / T", "智能油漆桶 ⇄ 套索铺色 / 45° 网点笔 / 台词气泡"),
-                ("L (再按切换)", "矩形选区 ⇄ 自由套索选区（画笔自动裁切在选区内）"),
-                ("Ctrl+D / Ctrl+Shift+I / Del", "取消选区 / 反选 / 清空选区像素"),
-                ("Ctrl+T (Enter / Esc)", "当前图层或选区内局部自由变形（确认 / 取消）"),
+                ("L / Ctrl+T (顶部手柄旋转)", "矩形⇄套索选区 / 图层或选区自由缩放与 360° 自由旋转"),
+                ("Ctrl+C / Ctrl+Shift+C / X / V", "复制当前层或选区 / 合并复制 / 剪切选区 / 从系统剪贴板粘贴"),
+                ("直接拖入文件 / 拖拽图层卡片", "拖入 PSD/图片自动建层 / 鼠标上下拖动图层卡片直接换序"),
                 ("Shift + 拖拽画笔", "拉出锋利直线（支持对称尺同步）"),
                 ("Space+左键 / R+左键 / M", "抓手平移画布 / 自由旋转画布 / 水平镜像翻转检查"),
                 ("Alt+点击 或 右键 / [ ]", "画布快速吸色 / 减小或增大笔刷直径"),
@@ -1569,12 +1725,12 @@ class MRShortcutsDialog(QtWidgets.QDialog):
             ]
             if is_zh
             else [
-                ("1 / 2 (B) / 4 / 5 / 6", "Pencil / G-Pen / Cel Shade / Airbrush / Blender"),
+                ("1 / 2 (B) / 4 / 5 / 6 / Q", "Pencil / G-Pen / Cel Shade / Airbrush / Blender / C Liquify"),
                 ("Hold E (spring-back) / Tap E", "Temporary Eraser (release -> back to brush) / Eraser"),
                 ("F (tap again) / G / T", "Smart Flood Fill ⇄ Lasso Fill / Halftone / Speech Bubble"),
-                ("L (tap again)", "Rectangular Marquee ⇄ Free Lasso Selection"),
-                ("Ctrl+D / Ctrl+Shift+I / Del", "Deselect / Invert Selection / Clear Selected Pixels"),
-                ("Ctrl+T (Enter / Esc)", "Transform Active Layer or Local Selection"),
+                ("L / Ctrl+T (Rotation Handle)", "Rect⇄Lasso Selection / Free Scale & 360° Free Rotate"),
+                ("Ctrl+C / Ctrl+Shift+C / X / V", "Copy Layer or Selection / Copy Merged / Cut / Paste"),
+                ("Drag Files / Drag Layer Cards", "Drop PSD or images as layers / Drag layer rows to reorder"),
                 ("Shift + Drag Brush", "Snap Crisp Straight Line"),
                 ("Space+Drag / R+Drag / M", "Pan Canvas / Free Rotate Canvas / Mirror Flip View"),
                 ("Alt+Click or Right-Click / [ ]", "Quick Eyedropper / Decrease or Increase Brush Size"),
@@ -1610,6 +1766,8 @@ class MRShortcutsDialog(QtWidgets.QDialog):
                 ("Space 或 K / J / L", "音画同步播放·暂停 / 后退 0.2s / 前进 0.2s"),
                 ("I / O / C (或 Ctrl+B)", "在红针处设入点 / 设出点 / ✂ 分割片段"),
                 ("M / ⚡ 自动打点", "在红针处手动打金色卡点标记 / 自动识别鼓点（时间轴磁吸）"),
+                ("监视器直接拖拽画中画 / 字幕", "预览模式下直接拖拽移动 V2 贴纸与字幕，拖右下角或滚轮缩放"),
+                ("直接拖入视频 / 配乐 / SRT / LUT", "拖入文件自动识别并导入 V1 片段、BGM、字幕或 3D LUT"),
                 ("鼠标拖轨道块左右边缘 ↔", "直接修剪 V1 / V2 / T1 片段时长，拖拽 V1 主体直接换序"),
                 ("◐ 洋葱皮逐帧 (剪辑内手绘)", "8 FPS 逐帧手绘动态漫刀光/闪电（自动叠印前后帧青绿影）"),
                 ("双击任意调色/音量滑杆", "一键将滑杆恢复默认值"),
@@ -1619,6 +1777,8 @@ class MRShortcutsDialog(QtWidgets.QDialog):
                 ("Space or K / J / L", "Synced Audio Play·Pause / Step -0.2s / Step +0.2s"),
                 ("I / O / C (or Ctrl+B)", "Set Trim In / Set Trim Out / ✂ Split Clip at Playhead"),
                 ("M / ⚡ Auto Beats", "Toggle Golden Beat Marker / Auto-Detect Drum Beats"),
+                ("Direct Monitor Drag PiP / Subs", "Drag V2 PiP stickers & subtitles on monitor; corner/wheel resize"),
+                ("Drop Video / Audio / SRT / LUT", "Auto-routes dropped media onto V1, BGM, subtitles, or 3D LUT"),
                 ("Drag Clip Left/Right Edge ↔", "Direct Timeline Edge Trim & Drag V1 Body to Reorder"),
                 ("◐ Onion Skin (Draw on Clip)", "8 FPS Frame-by-Frame FX Cel Animation"),
                 ("Double-Click Any Slider", "Snap Slider Back to Default Value"),

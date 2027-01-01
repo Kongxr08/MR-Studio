@@ -604,6 +604,35 @@ static inline void bilinear_sample(
     *r_out = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
 }
 
+static inline void bilinear_sample4(
+    const uint8_t* buf, int width, int height, int stride,
+    float fx, float fy, float* b_out, float* g_out, float* r_out, float* a_out
+) {
+    if (fx < 0.0f) fx = 0.0f; else if (fx > (float)width - 1.001f) fx = (float)width - 1.001f;
+    if (fy < 0.0f) fy = 0.0f; else if (fy > (float)height - 1.001f) fy = (float)height - 1.001f;
+    int x0 = (int)fx;
+    int y0 = (int)fy;
+    int x1 = (x0 + 1 < width) ? (x0 + 1) : x0;
+    int y1 = (y0 + 1 < height) ? (y0 + 1) : y0;
+    float tx = fx - (float)x0;
+    float ty = fy - (float)y0;
+
+    const uint8_t* p00 = buf + (size_t)y0 * stride + x0 * 4;
+    const uint8_t* p10 = buf + (size_t)y0 * stride + x1 * 4;
+    const uint8_t* p01 = buf + (size_t)y1 * stride + x0 * 4;
+    const uint8_t* p11 = buf + (size_t)y1 * stride + x1 * 4;
+
+    float w00 = (1.0f - tx) * (1.0f - ty);
+    float w10 = tx * (1.0f - ty);
+    float w01 = (1.0f - tx) * ty;
+    float w11 = tx * ty;
+
+    *b_out = p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
+    *g_out = p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
+    *r_out = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
+    *a_out = p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+}
+
 MR_EXPORT int mr_apply_local_brush(
     uint8_t* dst_base,
     const uint8_t* orig_bits,
@@ -684,41 +713,56 @@ MR_EXPORT int mr_apply_local_brush(
             int s_off = xx * 4;
 
             if (mode == 1) {
-                // Liquify Forward Push
+                // Liquify Forward Push (samples 4-channel premultiplied B,G,R,A so transparent drawing layers warp cleanly!)
                 float w_amt = falloff * strength * 0.92f;
                 float sx = (float)px - dx_vec * w_amt;
                 float sy = (float)py - dy_vec * w_amt;
-                float sb, sg, sr;
+                float sb, sg, sr, sa;
                 if (sx >= (float)rx0 && sx < (float)rx1 && sy >= (float)ry0 && sy < (float)ry1) {
-                    bilinear_sample(roi_snap, rw, rh, rw * 4, sx - (float)rx0, sy - (float)ry0, &sb, &sg, &sr);
+                    bilinear_sample4(roi_snap, rw, rh, rw * 4, sx - (float)rx0, sy - (float)ry0, &sb, &sg, &sr, &sa);
                 } else {
-                    bilinear_sample(dst_base, width, height, stride, sx, sy, &sb, &sg, &sr);
+                    bilinear_sample4(dst_base, width, height, stride, sx, sy, &sb, &sg, &sr, &sa);
                 }
-                out_row[out_off]     = clamp_u8(sb);
-                out_row[out_off + 1] = clamp_u8(sg);
-                out_row[out_off + 2] = clamp_u8(sr);
+                uint8_t ua = clamp_u8(sa);
+                uint8_t ub = clamp_u8(sb);
+                uint8_t ug = clamp_u8(sg);
+                uint8_t ur = clamp_u8(sr);
+                out_row[out_off]     = (ub > ua) ? ua : ub;
+                out_row[out_off + 1] = (ug > ua) ? ua : ug;
+                out_row[out_off + 2] = (ur > ua) ? ua : ur;
+                out_row[out_off + 3] = ua;
             } else if (mode == 2 || mode == 3) {
                 // Mode 2: Liquify Bloat | Mode 3: Liquify Pucker
                 float dir = (mode == 2) ? -1.0f : 1.0f;
                 float scale = 1.0f + dir * falloff * strength * 0.24f;
                 float sx = x1 + dx * scale;
                 float sy = y1 + dy * scale;
-                float sb, sg, sr;
+                float sb, sg, sr, sa;
                 if (sx >= (float)rx0 && sx < (float)rx1 && sy >= (float)ry0 && sy < (float)ry1) {
-                    bilinear_sample(roi_snap, rw, rh, rw * 4, sx - (float)rx0, sy - (float)ry0, &sb, &sg, &sr);
+                    bilinear_sample4(roi_snap, rw, rh, rw * 4, sx - (float)rx0, sy - (float)ry0, &sb, &sg, &sr, &sa);
                 } else {
-                    bilinear_sample(dst_base, width, height, stride, sx, sy, &sb, &sg, &sr);
+                    bilinear_sample4(dst_base, width, height, stride, sx, sy, &sb, &sg, &sr, &sa);
                 }
-                out_row[out_off]     = clamp_u8(sb);
-                out_row[out_off + 1] = clamp_u8(sg);
-                out_row[out_off + 2] = clamp_u8(sr);
+                uint8_t ua = clamp_u8(sa);
+                uint8_t ub = clamp_u8(sb);
+                uint8_t ug = clamp_u8(sg);
+                uint8_t ur = clamp_u8(sr);
+                out_row[out_off]     = (ub > ua) ? ua : ub;
+                out_row[out_off + 1] = (ug > ua) ? ua : ug;
+                out_row[out_off + 2] = (ur > ua) ? ua : ur;
+                out_row[out_off + 3] = ua;
             } else if (mode == 4) {
                 // Liquify Reconstruct
                 const uint8_t* op = ref_orig + (size_t)py * stride + out_off;
                 float mix = clamp01(falloff * strength * 0.65f);
-                out_row[out_off]     = clamp_u8(snap_row[s_off]     * (1.0f - mix) + op[0] * mix);
-                out_row[out_off + 1] = clamp_u8(snap_row[s_off + 1] * (1.0f - mix) + op[1] * mix);
-                out_row[out_off + 2] = clamp_u8(snap_row[s_off + 2] * (1.0f - mix) + op[2] * mix);
+                uint8_t ua = clamp_u8(snap_row[s_off + 3] * (1.0f - mix) + op[3] * mix);
+                uint8_t ub = clamp_u8(snap_row[s_off]     * (1.0f - mix) + op[0] * mix);
+                uint8_t ug = clamp_u8(snap_row[s_off + 1] * (1.0f - mix) + op[1] * mix);
+                uint8_t ur = clamp_u8(snap_row[s_off + 2] * (1.0f - mix) + op[2] * mix);
+                out_row[out_off]     = (ub > ua) ? ua : ub;
+                out_row[out_off + 1] = (ug > ua) ? ua : ug;
+                out_row[out_off + 2] = (ur > ua) ? ua : ur;
+                out_row[out_off + 3] = ua;
             } else if (mode == 5) {
                 // Spot Healing / Blemish Removal
                 float sum_b = 0.0f, sum_g = 0.0f, sum_r = 0.0f, sum_w = 0.0f;

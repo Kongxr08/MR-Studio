@@ -392,6 +392,26 @@ class MRDocument(QtCore.QObject):
         self.layersChanged.emit()
         return True
 
+    def reorder_layer(self, src_idx, dst_idx):
+        if not (0 <= src_idx < len(self.layers)):
+            return False
+        lyr = self.layers[src_idx]
+        if lyr.is_paper and lyr.locked:
+            return False
+        min_idx = 1 if (self.layers and self.layers[0].is_paper and self.layers[0].locked) else 0
+        target = max(min_idx, min(len(self.layers) - 1, int(dst_idx)))
+        if target == src_idx:
+            return False
+        self.push_undo()
+        self.layers.pop(src_idx)
+        self.layers.insert(target, lyr)
+        self.active_index = target
+        if self.solo_active:
+            self._apply_solo_visibility()
+        self.recomposite_all()
+        self.layersChanged.emit()
+        return True
+
     def merge_down(self):
         if self.solo_active:
             self.set_solo_mode(False)

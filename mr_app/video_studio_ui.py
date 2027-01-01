@@ -87,6 +87,9 @@ class VideoMonitorWidget(QtWidgets.QWidget):
     retouchStrokeStep = QtCore.pyqtSignal(str, QtCore.QPointF, QtCore.QPointF, float, float, bool)
     retouchStrokeFinished = QtCore.pyqtSignal()
 
+    overlayDragStarted = QtCore.pyqtSignal()
+    overlayManipulated = QtCore.pyqtSignal(str, object)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumHeight(240)
@@ -127,12 +130,19 @@ class VideoMonitorWidget(QtWidgets.QWidget):
         self._last_press = 0.85
         self._last_norm_pt = QtCore.QPointF()
 
-        # Onion-Skin frame-by-frame cel animation + V2 keyframe timing
+        # Onion-Skin frame-by-frame cel animation + V2 keyframe timing + Direct PiP/Subtitle monitor manipulation
         self.onion_enabled = False
         self.cel_idx = 0
         self.cel_total = 1
         self._global_time = 0.0
         self._tint_cache = {}
+        self._drawn_pips = []
+        self._drawn_subs = []
+        self._drag_overlay_kind = None
+        self._drag_overlay_obj = None
+        self._drag_overlay_offset = QtCore.QPointF()
+        self._drag_pip_start_scale = 35
+        self._drag_pip_start_pos = QtCore.QPointF()
 
     def _tinted_cel(self, cel, hex_c):
         key = (cel.cacheKey(), hex_c)
@@ -214,6 +224,8 @@ class VideoMonitorWidget(QtWidgets.QWidget):
         return QtCore.QPointF(npt.x() * paint_img.width(), npt.y() * paint_img.height())
 
     def paintEvent(self, event):
+        self._drawn_pips = []
+        self._drawn_subs = []
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
         p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
@@ -328,7 +340,12 @@ class VideoMonitorWidget(QtWidgets.QWidget):
                 p.restore()
             else:
                 pad = max(10, int(round(dw * 0.025)))
-                if pip_item.position == "tr":
+                pcx = getattr(pip_item, "custom_x", None)
+                pcy = getattr(pip_item, "custom_y", None)
+                if pcx is not None and pcy is not None:
+                    px = dest.left() + dw * float(pcx) - pw * 0.5
+                    py = dest.top() + dh * float(pcy) - ph * 0.5
+                elif pip_item.position == "tr":
                     px, py = dest.right() - pw - pad, dest.top() + pad
                 elif pip_item.position == "tl":
                     px, py = dest.left() + pad, dest.top() + pad
@@ -340,16 +357,22 @@ class VideoMonitorWidget(QtWidgets.QWidget):
                 sw, sh = pw * ksc, ph * ksc
                 pip_rect = QtCore.QRectF(px + kdx + (pw - sw) * 0.5, py + kdy + (ph - sh) * 0.5, sw, sh)
                 p.drawImage(pip_rect, pip_img)
-            if is_sel:
-                p.setPen(QtGui.QPen(QtGui.QColor("#C28BFF"), 2.0, QtCore.Qt.DashLine))
+            self._drawn_pips.append((pip_item, QtCore.QRectF(pip_rect)))
+            if is_sel or (self.interaction_mode == "preview" and pip_rect.contains(self._hover_pos)):
+                p.setPen(QtGui.QPen(QtGui.QColor("#C28BFF"), 1.8, QtCore.Qt.DashLine))
                 p.setBrush(QtCore.Qt.NoBrush)
                 p.drawRect(pip_rect)
+                # Bottom-right resize grip handle
+                p.setPen(QtGui.QPen(QtGui.QColor("#141022"), 1.2))
+                p.setBrush(QtGui.QColor("#E9D6FF"))
+                p.drawRect(QtCore.QRectF(pip_rect.right() - 4.5, pip_rect.bottom() - 4.5, 9.0, 9.0))
 
         # Draw live styled stroked subtitles (Clip subtitle + Independent T1 Subtitle Track segments)
         sub_objs = []
         clip = self._active_clip
         if clip is not None and (clip.subtitle or "").strip():
             sub_objs.append((
+                clip,
                 clip.subtitle.strip(), clip.sub_size, clip.sub_pos, clip.sub_box,
                 clip.sub_stroke, clip.sub_color,
                 getattr(clip, "sub_stroke_color", "#0B0E14"),
@@ -359,6 +382,7 @@ class VideoMonitorWidget(QtWidgets.QWidget):
         for seg in self._t1_subs:
             if (seg.text or "").strip():
                 sub_objs.append((
+                    seg,
                     seg.text.strip(), seg.sub_size, seg.sub_pos, seg.sub_box,
                     seg.sub_stroke, seg.sub_color,
                     getattr(seg, "sub_stroke_color", "#0B0E14"),
@@ -366,7 +390,7 @@ class VideoMonitorWidget(QtWidgets.QWidget):
                     getattr(seg, "sub_style", "classic"),
                 ))
 
-        for txt, s_sz, s_pos, s_box, s_stroke, s_col, s_scol, s_shadow, s_style in sub_objs:
+        for sub_ref, txt, s_sz, s_pos, s_box, s_stroke, s_col, s_scol, s_shadow, s_style in sub_objs:
             scale_f = dh / 720.0
             px_sz = max(13, int(round(s_sz * scale_f)))
             sf = QtGui.QFont("Microsoft YaHei UI", 10)
@@ -383,19 +407,30 @@ class VideoMonitorWidget(QtWidgets.QWidget):
                 tw = fm.horizontalAdvance(txt)
             th = fm.height()
 
-            cx = dest.center().x()
-            if s_pos == "top":
-                cy = dest.top() + max(th + 14.0, dh * 0.11)
-            elif s_pos == "center":
-                cy = dest.center().y()
+            scx = getattr(sub_ref, "sub_custom_x", None)
+            scy = getattr(sub_ref, "sub_custom_y", None)
+            if scx is not None and scy is not None:
+                cx = dest.left() + max(tw * 0.5 + 14.0, min(dw - tw * 0.5 - 14.0, dw * float(scx)))
+                cy = dest.top() + max(th * 0.6 + 8.0, min(dh - th * 0.6 - 8.0, dh * float(scy)))
             else:
-                cy = dest.bottom() - max(th * 0.7 + 12.0, dh * 0.085)
+                cx = dest.center().x()
+                if s_pos == "top":
+                    cy = dest.top() + max(th + 14.0, dh * 0.11)
+                elif s_pos == "center":
+                    cy = dest.center().y()
+                else:
+                    cy = dest.bottom() - max(th * 0.7 + 12.0, dh * 0.085)
 
             pill = QtCore.QRectF(cx - tw / 2.0 - 14.0, cy - th / 2.0 - 5.0, tw + 28.0, th + 10.0)
+            self._drawn_subs.append((sub_ref, QtCore.QRectF(pill)))
             if s_box:
                 p.setPen(QtCore.Qt.NoPen)
                 p.setBrush(QtGui.QColor(10, 13, 20, 178))
                 p.drawRoundedRect(pill, 6.0, 6.0)
+            if self.interaction_mode == "preview" and (self._drag_overlay_obj is sub_ref or pill.contains(self._hover_pos)):
+                p.setPen(QtGui.QPen(QtGui.QColor("#5CE1FF"), 1.3, QtCore.Qt.DashLine))
+                p.setBrush(QtCore.Qt.NoBrush)
+                p.drawRoundedRect(pill.adjusted(-1, -1, 1, 1), 6.0, 6.0)
 
             path = QtGui.QPainterPath()
             tx = cx - tw / 2.0
@@ -506,9 +541,43 @@ class VideoMonitorWidget(QtWidgets.QWidget):
                 self._dragging_split = True
                 return
 
-        if event.button() != QtCore.Qt.LeftButton or self._active_clip is None:
+        if event.button() != QtCore.Qt.LeftButton:
             return
         if not dest.contains(event.pos()):
+            return
+
+        # 2. Preview-mode Direct Mouse Drag & Corner Resize of Subtitles and V2 PiP Stickers!
+        if self.interaction_mode == "preview":
+            for sub_obj, pill_r in reversed(self._drawn_subs):
+                if pill_r.adjusted(-4.0, -4.0, 4.0, 4.0).contains(pos):
+                    self.overlayDragStarted.emit()
+                    self._drag_overlay_kind = "sub_move"
+                    self._drag_overlay_obj = sub_obj
+                    self._drag_overlay_offset = pos - pill_r.center()
+                    self.setCursor(QtCore.Qt.ClosedHandCursor)
+                    self.update()
+                    return
+            for pip_item, pip_r in reversed(self._drawn_pips):
+                grip_r = QtCore.QRectF(pip_r.right() - 13.0, pip_r.bottom() - 13.0, 22.0, 22.0)
+                if grip_r.contains(pos):
+                    self.overlayDragStarted.emit()
+                    self._drag_overlay_kind = "pip_resize"
+                    self._drag_overlay_obj = pip_item
+                    self._drag_pip_start_scale = int(pip_item.scale_pct)
+                    self._drag_pip_start_pos = QtCore.QPointF(pos)
+                    self.setCursor(QtCore.Qt.SizeFDiagCursor)
+                    self.update()
+                    return
+                if pip_r.contains(pos):
+                    self.overlayDragStarted.emit()
+                    self._drag_overlay_kind = "pip_move"
+                    self._drag_overlay_obj = pip_item
+                    self._drag_overlay_offset = pos - pip_r.center()
+                    self.setCursor(QtCore.Qt.ClosedHandCursor)
+                    self.update()
+                    return
+
+        if self._active_clip is None:
             return
 
         if self.interaction_mode == "draw":
@@ -530,6 +599,40 @@ class VideoMonitorWidget(QtWidgets.QWidget):
             self.update()
             return
 
+        if self._drag_overlay_kind is not None and self._drag_overlay_obj is not None and not dest.isEmpty():
+            if self._drag_overlay_kind == "sub_move":
+                c_pt = pos - self._drag_overlay_offset
+                nx = max(0.05, min(0.95, (c_pt.x() - dest.left()) / max(1.0, float(dest.width()))))
+                ny = max(0.05, min(0.95, (c_pt.y() - dest.top()) / max(1.0, float(dest.height()))))
+                self._drag_overlay_obj.sub_custom_x = round(nx, 4)
+                self._drag_overlay_obj.sub_custom_y = round(ny, 4)
+                self.overlayManipulated.emit("sub", self._drag_overlay_obj)
+                self.update()
+                return
+            if self._drag_overlay_kind == "pip_move":
+                c_pt = pos - self._drag_overlay_offset
+                nx = max(0.04, min(0.96, (c_pt.x() - dest.left()) / max(1.0, float(dest.width()))))
+                ny = max(0.04, min(0.96, (c_pt.y() - dest.top()) / max(1.0, float(dest.height()))))
+                pip = self._drag_overlay_obj
+                if getattr(pip, "keyframe_anim", "none") == "custom":
+                    pip.kf_start_x = round(nx, 3)
+                    pip.kf_start_y = round(ny, 3)
+                    pip.kf_end_x = round(nx, 3)
+                    pip.kf_end_y = round(ny, 3)
+                else:
+                    pip.custom_x = round(nx, 4)
+                    pip.custom_y = round(ny, 4)
+                self.overlayManipulated.emit("pip", pip)
+                self.update()
+                return
+            if self._drag_overlay_kind == "pip_resize":
+                pip = self._drag_overlay_obj
+                dx_pct = ((pos.x() - self._drag_pip_start_pos.x()) / max(1.0, float(dest.width()))) * 140.0
+                pip.scale_pct = max(15, min(100, int(round(self._drag_pip_start_scale + dx_pct))))
+                self.overlayManipulated.emit("pip", pip)
+                self.update()
+                return
+
         if self._drawing_active and (event.buttons() & QtCore.Qt.LeftButton):
             self._continue_draw_stroke(pos, 0.88)
             return
@@ -541,18 +644,36 @@ class VideoMonitorWidget(QtWidgets.QWidget):
             self._last_norm_pt = npt
             return
 
-        if self.interaction_mode != "preview":
-            self.update()
+        self.update()
 
     def mouseReleaseEvent(self, event):
         if self._dragging_split:
             self._dragging_split = False
+        if self._drag_overlay_kind is not None:
+            self._drag_overlay_kind = None
+            self._drag_overlay_obj = None
+            if self.interaction_mode == "preview":
+                self.unsetCursor()
         if self._drawing_active:
             self._end_draw_stroke()
         if self._retouching_active:
             self._retouching_active = False
             self.retouchStrokeFinished.emit()
         self.update()
+
+    def wheelEvent(self, event):
+        if self.interaction_mode == "preview" and not self._last_dest.isEmpty():
+            pos = QtCore.QPointF(event.pos())
+            for pip_item, pip_r in reversed(self._drawn_pips):
+                if pip_r.contains(pos):
+                    self.overlayDragStarted.emit()
+                    delta = 3 if event.angleDelta().y() > 0 else -3
+                    pip_item.scale_pct = max(15, min(100, int(pip_item.scale_pct) + delta))
+                    self.overlayManipulated.emit("pip", pip_item)
+                    self.update()
+                    event.accept()
+                    return
+        super().wheelEvent(event)
 
     def _start_draw_stroke(self, screen_pos, pressure):
         if self._active_clip is None or self._last_dest.isEmpty():
@@ -652,6 +773,7 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setAcceptDrops(True)
         self.setFocusPolicy(QtCore.Qt.ClickFocus)
         self.engine = MRVideoEngine()
         self.clips = []
@@ -981,6 +1103,8 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.monitor.paintStrokeFinished.connect(self._on_in_video_paint_finished)
         self.monitor.retouchStrokeStep.connect(self._on_in_video_retouch_step)
         self.monitor.retouchStrokeFinished.connect(self._on_in_video_retouch_finished)
+        self.monitor.overlayDragStarted.connect(self._push_undo_snapshot)
+        self.monitor.overlayManipulated.connect(self._on_monitor_overlay_manipulated)
         self._highlight_vdraw_color_swatches("#FF4D5E")
         c_lay.addWidget(self.monitor, 1)
 
@@ -2623,7 +2747,11 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             return
         pip.start_time = self.spin_pip_start.value()
         pip.duration = self.spin_pip_dur.value()
-        pip.position = self.cmb_pip_pos.currentData() or "br"
+        new_pos = self.cmb_pip_pos.currentData() or "br"
+        if self.sender() is self.cmb_pip_pos:
+            pip.custom_x = None
+            pip.custom_y = None
+        pip.position = new_pos
         pip.scale_pct = self.spin_pip_scale.value()
         pip.chroma_key = self.cmb_pip_key.currentData() or "none"
         pip.keyframe_anim = self.cmb_pip_anim.currentData() or "none"
@@ -2872,6 +3000,9 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             t1.text = self.edit_sub.text()
             t1.sub_size = self.spin_sub_size.value()
             t1.sub_stroke = self.spin_sub_stroke.value()
+            if self.sender() is self.cmb_sub_pos:
+                t1.sub_custom_x = None
+                t1.sub_custom_y = None
             t1.sub_pos = self.cmb_sub_pos.currentData() or "bottom"
             t1.sub_box = self.chk_sub_box.isChecked()
             self.timeline.canvas.update()
@@ -2883,6 +3014,9 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         clip.subtitle = self.edit_sub.text()
         clip.sub_size = self.spin_sub_size.value()
         clip.sub_stroke = self.spin_sub_stroke.value()
+        if self.sender() is self.cmb_sub_pos:
+            clip.sub_custom_x = None
+            clip.sub_custom_y = None
         clip.sub_pos = self.cmb_sub_pos.currentData() or "bottom"
         clip.sub_box = self.chk_sub_box.isChecked()
         self.timeline.canvas.update()
@@ -3380,6 +3514,66 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
                 self.toastRequested.emit(STRINGS[self.lang]["toast_pip_added"] + pip.title)
             except Exception:
                 pass
+
+    def _on_monitor_overlay_manipulated(self, kind, obj):
+        self.modified = True
+        if kind == "pip" and obj in self.pip_overlays:
+            idx = self.pip_overlays.index(obj)
+            self.selected_pip_idx = idx
+            self.timeline.canvas.selected_v2 = idx
+            self._populate_inspector()
+        elif kind == "sub" and obj in self.subtitle_segments:
+            idx = self.subtitle_segments.index(obj)
+            self.selected_t1_idx = idx
+            self.timeline.canvas.selected_t1 = idx
+            self._populate_inspector()
+
+    def handle_dropped_files(self, paths):
+        """Universal drag-and-drop router for Video Studio (.mrv, .srt, .cube, audio BGM, video & image clips)."""
+        s = STRINGS[self.lang]
+        media_clips = []
+        handled = 0
+        aud_exts = {".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus"}
+        vid_img_exts = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".gif", ".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+
+        for raw_p in (paths or []):
+            if not raw_p or not os.path.isfile(raw_p):
+                continue
+            ext = os.path.splitext(raw_p)[1].lower()
+            if ext == ".mrv":
+                if self.load_mrv_project(raw_p):
+                    self.toastRequested.emit(s["toast_mrv_loaded"] + os.path.basename(raw_p))
+                    handled += 1
+            elif ext == ".srt":
+                n = self.import_srt_file(raw_p)
+                self.toastRequested.emit(f"{s['toast_srt_done']}{n} clips")
+                handled += 1
+            elif ext == ".cube":
+                if self.load_video_cube_lut_path(raw_p):
+                    handled += 1
+            elif ext in aud_exts:
+                self.set_bgm_file(raw_p, push_undo=True)
+                handled += 1
+            elif ext in vid_img_exts:
+                try:
+                    media_clips.append(self.engine.probe_media(raw_p))
+                except Exception:
+                    pass
+
+        if media_clips:
+            self.add_clips(media_clips)
+            self.toastRequested.emit(f"{s['toast_clip_added']}{len(media_clips)}")
+            handled += len(media_clips)
+        return handled
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        urls = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        if urls and self.handle_dropped_files(urls) > 0:
+            event.acceptProposedAction()
 
     def select_bgm_dialog(self):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(

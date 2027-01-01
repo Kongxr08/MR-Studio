@@ -1,6 +1,8 @@
+import ctypes
 import math
 from PyQt5 import QtCore, QtGui, QtWidgets
 from .engine import MRBrushEngine, smart_flood_fill
+from .retouch_engine import NATIVE_DSP
 
 
 class MRCanvasView(QtWidgets.QWidget):
@@ -86,7 +88,7 @@ class MRCanvasView(QtWidgets.QWidget):
         # Lasso fill state
         self._lasso_points = []
 
-        # Transform state (supports full-layer OR active-selection local transform!)
+        # Transform state (supports full-layer OR active-selection local scale, move & 360° free rotation!)
         self._tx_active = False
         self._tx_orig_img = None
         self._tx_bg_img = None
@@ -94,9 +96,13 @@ class MRCanvasView(QtWidgets.QWidget):
         self._tx_sel_path_orig = None
         self._tx_bounds = QtCore.QRectF()
         self._tx_rect = QtCore.QRectF()
-        self._tx_drag_mode = None  # "move" or corner "tl", "tr", "bl", "br"
+        self._tx_angle_deg = 0.0
+        self._tx_start_angle = 0.0
+        self._tx_drag_start_ang = 0.0
+        self._tx_drag_mode = None  # "move", "rotate", or corner "tl", "tr", "bl", "br"
         self._tx_drag_start = QtCore.QPointF()
         self._tx_rect_start = QtCore.QRectF()
+        self._liq_alpha_snap = None
 
         # Live cursor tracking
         self._cursor_widget_pos = None
@@ -469,25 +475,45 @@ class MRCanvasView(QtWidgets.QWidget):
             p.drawPolygon(poly)
 
         if self._tx_active and not self._tx_rect.isEmpty():
-            c_pts = [
-                self.doc_to_widget(self._tx_rect.topLeft()),
-                self.doc_to_widget(self._tx_rect.topRight()),
-                self.doc_to_widget(self._tx_rect.bottomRight()),
-                self.doc_to_widget(self._tx_rect.bottomLeft()),
-            ]
+            quad_doc, top_mid_doc, rot_pt_doc = self._tx_rotated_points()
+            c_pts = [self.doc_to_widget(pt) for pt in quad_doc]
+            w_top_mid = self.doc_to_widget(top_mid_doc)
+            w_rot_pt = self.doc_to_widget(rot_pt_doc)
+
             p.setPen(QtGui.QPen(QtGui.QColor("#35ADFF"), 1.6, QtCore.Qt.DashLine))
             p.setBrush(QtCore.Qt.NoBrush)
             p.drawPolygon(QtGui.QPolygonF(c_pts))
+
+            # Rotation stem & glowing cyan 360° rotation handle
+            p.setPen(QtGui.QPen(QtGui.QColor("#3CE8FF"), 1.8))
+            p.drawLine(w_top_mid, w_rot_pt)
+            p.setPen(QtGui.QPen(QtGui.QColor("#0F131A"), 1.4))
+            p.setBrush(QtGui.QColor("#3CE8FF"))
+            p.drawEllipse(w_rot_pt, 6.0, 6.0)
+
             p.setPen(QtGui.QPen(QtGui.QColor("#0F131A"), 1.2))
             p.setBrush(QtGui.QColor("#F2F7FF"))
             for cpt in c_pts:
                 p.drawRect(QtCore.QRectF(cpt.x() - 4.5, cpt.y() - 4.5, 9.0, 9.0))
 
+            if abs(self._tx_angle_deg) > 0.1:
+                ang_txt = f"{self._tx_angle_deg:+.1f}°"
+                af = QtGui.QFont("Segoe UI", 8)
+                af.setBold(True)
+                p.setFont(af)
+                tw_a = QtGui.QFontMetrics(af).horizontalAdvance(ang_txt) + 12
+                ar = QtCore.QRectF(w_rot_pt.x() + 10.0, w_rot_pt.y() - 10.0, tw_a, 19.0)
+                p.setPen(QtGui.QPen(QtGui.QColor("#3CE8FF"), 1.0))
+                p.setBrush(QtGui.QColor(15, 22, 34, 225))
+                p.drawRoundedRect(ar, 4.0, 4.0)
+                p.setPen(QtGui.QColor("#EAF6FF"))
+                p.drawText(ar, QtCore.Qt.AlignCenter, ang_txt)
+
         if (
             self._cursor_widget_pos is not None
             and not self._panning
             and not self._rotating_view
-            and self.current_tool in ("pencil", "gpen", "eraser", "cel", "tone", "airbrush", "blender")
+            and self.current_tool in ("pencil", "gpen", "eraser", "cel", "tone", "airbrush", "blender", "liquify")
         ):
             r_px = max(2.0, (self.brush_size * self.zoom) / 2.0)
             p.setBrush(QtCore.Qt.NoBrush)
@@ -730,6 +756,18 @@ class MRCanvasView(QtWidgets.QWidget):
             self._press_transform(dpos)
             return
 
+        if self.current_tool == "liquify":
+            if lyr.is_paper:
+                return
+            self.document.push_undo(lyr)
+            self._drawing = True
+            self._stroke_layer = lyr
+            self._sel_pre_stroke_img = lyr.image.copy() if self.has_selection() else None
+            self._liq_alpha_snap = lyr.image.copy() if lyr.alpha_locked else None
+            self._prev_pt = QtCore.QPointF(dpos)
+            self._raw_target_pos = QtCore.QPointF(dpos)
+            return
+
         if self.current_tool == "fill":
             if self.lasso_fill_mode:
                 self._lasso_points = [dpos]
@@ -890,6 +928,13 @@ class MRCanvasView(QtWidgets.QWidget):
         if not self._drawing:
             return
 
+        if self.current_tool == "liquify":
+            self._raw_target_pos = QtCore.QPointF(dpos)
+            if self._stroke_layer is not None:
+                self._apply_liquify_segment(self._stroke_layer, self._prev_pt, dpos)
+            self._prev_pt = QtCore.QPointF(dpos)
+            return
+
         if self.current_tool == "fill" and self.lasso_fill_mode:
             if not self._lasso_points or math.hypot(
                 dpos.x() - self._lasso_points[-1].x(), dpos.y() - self._lasso_points[-1].y()
@@ -975,6 +1020,16 @@ class MRCanvasView(QtWidgets.QWidget):
             return
 
         if not self._drawing:
+            return
+
+        if self.current_tool == "liquify":
+            if self._stroke_layer is not None:
+                self._apply_liquify_segment(self._stroke_layer, self._prev_pt, dpos)
+            self._drawing = False
+            self._stroke_layer = None
+            self._sel_pre_stroke_img = None
+            self._liq_alpha_snap = None
+            self.strokeFinished.emit()
             return
 
         if self.current_tool == "fill" and self.lasso_fill_mode:
@@ -1092,29 +1147,99 @@ class MRCanvasView(QtWidgets.QWidget):
             self._tx_float_img = None
             self._tx_bounds = self._compute_nonempty_bounds(lyr.image)
         self._tx_rect = QtCore.QRectF(self._tx_bounds)
+        self._tx_angle_deg = 0.0
         self.update()
+
+    def _tx_rotated_points(self):
+        r = self._tx_rect
+        cx, cy = r.center().x(), r.center().y()
+        t = QtGui.QTransform()
+        t.translate(cx, cy)
+        if abs(self._tx_angle_deg) > 1e-3:
+            t.rotate(self._tx_angle_deg)
+        t.translate(-cx, -cy)
+        quad = [
+            t.map(r.topLeft()),
+            t.map(r.topRight()),
+            t.map(r.bottomRight()),
+            t.map(r.bottomLeft()),
+        ]
+        top_mid = t.map(QtCore.QPointF(cx, r.top()))
+        stem = 28.0 / max(0.15, self.zoom)
+        rot_pt = t.map(QtCore.QPointF(cx, r.top() - stem))
+        return quad, top_mid, rot_pt
 
     def _press_transform(self, dpos):
         if not self._tx_active:
             self.begin_transform()
         if not self._tx_active:
             return
-        tol = 14.0 / max(0.1, self.zoom)
-        corners = {
-            "tl": self._tx_rect.topLeft(),
-            "tr": self._tx_rect.topRight(),
-            "bl": self._tx_rect.bottomLeft(),
-            "br": self._tx_rect.bottomRight(),
-        }
-        for k, cpt in corners.items():
+        tol = 16.0 / max(0.1, self.zoom)
+        quad, _top_mid, rot_pt = self._tx_rotated_points()
+
+        if math.hypot(dpos.x() - rot_pt.x(), dpos.y() - rot_pt.y()) <= tol:
+            c = self._tx_rect.center()
+            self._tx_drag_mode = "rotate"
+            self._tx_start_angle = self._tx_angle_deg
+            self._tx_drag_start_ang = math.degrees(math.atan2(dpos.y() - c.y(), dpos.x() - c.x()))
+            return
+
+        for k, cpt in zip(("tl", "tr", "br", "bl"), quad):
             if math.hypot(dpos.x() - cpt.x(), dpos.y() - cpt.y()) <= tol:
                 self._tx_drag_mode = k
                 self._tx_drag_start = dpos
                 self._tx_rect_start = QtCore.QRectF(self._tx_rect)
                 return
-        self._tx_drag_mode = "move"
-        self._tx_drag_start = dpos
-        self._tx_rect_start = QtCore.QRectF(self._tx_rect)
+
+        if QtGui.QPolygonF(quad).containsPoint(dpos, QtCore.Qt.OddEvenFill):
+            self._tx_drag_mode = "move"
+            self._tx_drag_start = dpos
+            self._tx_rect_start = QtCore.QRectF(self._tx_rect)
+        else:
+            c = self._tx_rect.center()
+            self._tx_drag_mode = "rotate"
+            self._tx_start_angle = self._tx_angle_deg
+            self._tx_drag_start_ang = math.degrees(math.atan2(dpos.y() - c.y(), dpos.x() - c.x()))
+
+    def _render_active_transform_preview(self, lyr):
+        cx, cy = self._tx_rect.center().x(), self._tx_rect.center().y()
+        local_dst = QtCore.QRectF(
+            -self._tx_rect.width() * 0.5,
+            -self._tx_rect.height() * 0.5,
+            self._tx_rect.width(),
+            self._tx_rect.height(),
+        )
+        if self._tx_bg_img is not None and self._tx_float_img is not None:
+            lyr.image = self._tx_bg_img.copy()
+            p = QtGui.QPainter(lyr.image)
+            p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+            p.translate(cx, cy)
+            if abs(self._tx_angle_deg) > 1e-3:
+                p.rotate(self._tx_angle_deg)
+            p.drawImage(local_dst, self._tx_float_img, self._tx_bounds)
+            p.end()
+            if self._tx_sel_path_orig is not None:
+                sx = self._tx_rect.width() / max(1.0, self._tx_bounds.width())
+                sy = self._tx_rect.height() / max(1.0, self._tx_bounds.height())
+                stx = QtGui.QTransform()
+                stx.translate(cx, cy)
+                if abs(self._tx_angle_deg) > 1e-3:
+                    stx.rotate(self._tx_angle_deg)
+                stx.scale(sx, sy)
+                stx.translate(-self._tx_bounds.center().x(), -self._tx_bounds.center().y())
+                self.selection_path = stx.map(self._tx_sel_path_orig)
+        else:
+            lyr.image.fill(QtCore.Qt.transparent)
+            p = QtGui.QPainter(lyr.image)
+            p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+            p.translate(cx, cy)
+            if abs(self._tx_angle_deg) > 1e-3:
+                p.rotate(self._tx_angle_deg)
+            p.drawImage(local_dst, self._tx_orig_img, self._tx_bounds)
+            p.end()
+        self.document.recomposite_all()
 
     def _move_transform(self, dpos):
         if not self._tx_active or self._tx_orig_img is None:
@@ -1122,49 +1247,94 @@ class MRCanvasView(QtWidgets.QWidget):
         lyr = self.document.active_layer()
         if lyr is None:
             return
+
+        if self._tx_drag_mode == "rotate":
+            c = self._tx_rect.center()
+            cur_ang = math.degrees(math.atan2(dpos.y() - c.y(), dpos.x() - c.x()))
+            ang = ((self._tx_start_angle + (cur_ang - self._tx_drag_start_ang) + 180.0) % 360.0) - 180.0
+            self._tx_angle_deg = 0.0 if abs(ang) < 0.05 else ang
+            self._render_active_transform_preview(lyr)
+            return
+
         dx = dpos.x() - self._tx_drag_start.x()
         dy = dpos.y() - self._tx_drag_start.y()
         r = QtCore.QRectF(self._tx_rect_start)
         if self._tx_drag_mode == "move":
             r.translate(dx, dy)
-        elif self._tx_drag_mode == "tl":
-            r.setTopLeft(r.topLeft() + QtCore.QPointF(dx, dy))
-        elif self._tx_drag_mode == "tr":
-            r.setTopRight(r.topRight() + QtCore.QPointF(dx, dy))
-        elif self._tx_drag_mode == "bl":
-            r.setBottomLeft(r.bottomLeft() + QtCore.QPointF(dx, dy))
-        elif self._tx_drag_mode == "br":
-            r.setBottomRight(r.bottomRight() + QtCore.QPointF(dx, dy))
+        else:
+            rad = math.radians(-self._tx_angle_deg)
+            ldx = dx * math.cos(rad) - dy * math.sin(rad)
+            ldy = dx * math.sin(rad) + dy * math.cos(rad)
+            dpt = QtCore.QPointF(ldx, ldy)
+            if self._tx_drag_mode == "tl":
+                r.setTopLeft(r.topLeft() + dpt)
+            elif self._tx_drag_mode == "tr":
+                r.setTopRight(r.topRight() + dpt)
+            elif self._tx_drag_mode == "bl":
+                r.setBottomLeft(r.bottomLeft() + dpt)
+            elif self._tx_drag_mode == "br":
+                r.setBottomRight(r.bottomRight() + dpt)
 
         if abs(r.width()) >= 8 and abs(r.height()) >= 8:
             self._tx_rect = r.normalized()
-            if self._tx_bg_img is not None and self._tx_float_img is not None:
-                lyr.image = self._tx_bg_img.copy()
-                p = QtGui.QPainter(lyr.image)
-                p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
-                p.drawImage(self._tx_rect, self._tx_float_img, self._tx_bounds)
-                p.end()
-                if self._tx_sel_path_orig is not None:
-                    sx = self._tx_rect.width() / max(1.0, self._tx_bounds.width())
-                    sy = self._tx_rect.height() / max(1.0, self._tx_bounds.height())
-                    stx = QtGui.QTransform()
-                    stx.translate(self._tx_rect.left(), self._tx_rect.top())
-                    stx.scale(sx, sy)
-                    stx.translate(-self._tx_bounds.left(), -self._tx_bounds.top())
-                    self.selection_path = stx.map(self._tx_sel_path_orig)
-            else:
-                lyr.image.fill(QtCore.Qt.transparent)
-                p = QtGui.QPainter(lyr.image)
-                p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
-                p.drawImage(self._tx_rect, self._tx_orig_img, self._tx_bounds)
-                p.end()
-            self.document.recomposite_all()
+            self._render_active_transform_preview(lyr)
+
+    def _apply_liquify_segment(self, lyr, p0, p1):
+        if NATIVE_DSP is None or NATIVE_DSP.lib is None or self.document is None:
+            return QtCore.QRect()
+        dist = math.hypot(p1.x() - p0.x(), p1.y() - p0.y())
+        if dist < 0.35:
+            return QtCore.QRect()
+        rad = max(3.0, self.brush_size * 0.5)
+        strength = max(0.10, min(1.0, 0.86 * self.brush_opacity))
+        img = lyr.image
+        w, h = img.width(), img.height()
+        bpl = img.bytesPerLine()
+        ptr = int(img.bits())
+
+        steps = max(1, min(16, int(math.ceil(dist / max(2.5, rad * 0.30)))))
+        dirty = QtCore.QRect()
+        last = p0
+        for k in range(1, steps + 1):
+            t = k / float(steps)
+            cur = QtCore.QPointF(p0.x() + (p1.x() - p0.x()) * t, p0.y() + (p1.y() - p0.y()) * t)
+            for sp0, sp1 in self._symmetry_segment_pairs(last, cur):
+                NATIVE_DSP.lib.mr_apply_local_brush(
+                    ctypes.c_void_p(ptr),
+                    None,
+                    w, h, bpl,
+                    1,
+                    float(sp0.x()), float(sp0.y()),
+                    float(sp1.x()), float(sp1.y()),
+                    float(rad), float(strength),
+                    0.0, 0.0,
+                )
+                pad = int(math.ceil(rad + 4.0))
+                rx0 = max(0, int(min(sp0.x(), sp1.x())) - pad)
+                ry0 = max(0, int(min(sp0.y(), sp1.y())) - pad)
+                rx1 = min(w - 1, int(max(sp0.x(), sp1.x())) + pad)
+                ry1 = min(h - 1, int(max(sp0.y(), sp1.y())) + pad)
+                if rx1 >= rx0 and ry1 >= ry0:
+                    d = QtCore.QRect(rx0, ry0, rx1 - rx0 + 1, ry1 - ry0 + 1)
+                    dirty = d if dirty.isEmpty() else dirty.united(d)
+            last = cur
+
+        if not dirty.isEmpty():
+            if lyr.alpha_locked and self._liq_alpha_snap is not None:
+                pa = QtGui.QPainter(lyr.image)
+                pa.setCompositionMode(QtGui.QPainter.CompositionMode_DestinationIn)
+                pa.drawImage(dirty, self._liq_alpha_snap, dirty)
+                pa.end()
+            if self._sel_pre_stroke_img is not None:
+                self._apply_selection_clip_restore(lyr.image, self._sel_pre_stroke_img, dirty)
+            self.document.recomposite_rect(dirty)
+        return dirty
 
     def commit_transform(self):
         if not self._tx_active or self._tx_orig_img is None:
             return
         lyr = self.document.active_layer()
-        if lyr is not None and self._tx_rect != self._tx_bounds:
+        if lyr is not None and (self._tx_rect != self._tx_bounds or abs(self._tx_angle_deg) > 0.05):
             transformed = lyr.image.copy()
             lyr.image = self._tx_orig_img
             self.document.push_undo(lyr)
@@ -1172,6 +1342,7 @@ class MRCanvasView(QtWidgets.QWidget):
             self.document.recomposite_all()
             self.strokeFinished.emit()
         self._tx_active = False
+        self._tx_angle_deg = 0.0
         self._tx_orig_img = None
         self._tx_bg_img = None
         self._tx_float_img = None
@@ -1187,6 +1358,7 @@ class MRCanvasView(QtWidgets.QWidget):
             if self._tx_sel_path_orig is not None:
                 self.selection_path = QtGui.QPainterPath(self._tx_sel_path_orig)
         self._tx_active = False
+        self._tx_angle_deg = 0.0
         self._tx_orig_img = None
         self._tx_bg_img = None
         self._tx_float_img = None

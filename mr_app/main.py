@@ -25,7 +25,13 @@ from .video_studio_ui import MRVideoStudioWorkspace
 from .retouch_engine import NATIVE_DSP
 from .retouch_studio_ui import MRRetouchStudioWorkspace
 from .async_workers import MRAutoSaveManager
-from .manga_tools import MRMangaFXDialog, MRReferencePinboard, MRSpeechBubbleDialog
+from .manga_tools import (
+    MRMangaFXDialog,
+    MRReferencePinboard,
+    MRSlicerExportDialog,
+    MRSpeechBubbleDialog,
+    slice_qimage_to_folder,
+)
 
 
 DEFAULT_TOOL_SIZES = {
@@ -36,6 +42,7 @@ DEFAULT_TOOL_SIZES = {
     "tone": 68,
     "airbrush": 135,
     "blender": 55,
+    "liquify": 64,
 }
 
 
@@ -88,6 +95,8 @@ class MRMainWindow(QtWidgets.QMainWindow):
 
         self.setObjectName("MRRoot")
         self.setStyleSheet(APP_STYLESHEET)
+        self.setAcceptDrops(True)
+        self._clip_sel_origin = None
         self.resize(1440, 900)
         self._apply_window_icon()
 
@@ -335,6 +344,7 @@ class MRMainWindow(QtWidgets.QMainWindow):
         self.top_bar.openClicked.connect(self.open_file_dialog)
         self.top_bar.saveClicked.connect(self.save_project_dialog)
         self.top_bar.exportClicked.connect(self.export_image_dialog)
+        self.top_bar.exportSliceClicked.connect(self.open_slicer_export_dialog)
         self.top_bar.undoClicked.connect(self.do_undo)
         self.top_bar.redoClicked.connect(self.do_redo)
         self.top_bar.sizeChanged.connect(self.set_brush_size)
@@ -395,6 +405,7 @@ class MRMainWindow(QtWidgets.QMainWindow):
         self.layer_control.soloToggled.connect(self.toggle_solo_mode)
         self.layer_control.selectDisplayRow.connect(self.select_display_row)
         self.layer_control.toggleVisDisplayRow.connect(self.toggle_vis_display_row)
+        self.layer_control.reorderDisplayRow.connect(self.reorder_display_row)
         self.layer_control.blendModeChanged.connect(self.set_layer_blend)
         self.layer_control.alphaLockToggled.connect(self.set_layer_alpha_lock)
         self.layer_control.clipAlphaToggled.connect(self.set_layer_clip_alpha)
@@ -414,6 +425,7 @@ class MRMainWindow(QtWidgets.QMainWindow):
             ("4", lambda: self.select_tool("cel")),
             ("5", lambda: self.select_tool("airbrush")),
             ("6", lambda: self.select_tool("blender")),
+            ("Q", lambda: self.select_tool("liquify")),
             ("G", lambda: self.select_tool("tone")),
             ("T", lambda: self.select_tool("bubble")),
             ("P", lambda: self.select_tool("picker")),
@@ -440,6 +452,10 @@ class MRMainWindow(QtWidgets.QMainWindow):
             ("Ctrl+Z", self.do_undo),
             ("Ctrl+Y", self.do_redo),
             ("Ctrl+Shift+Z", self.do_redo),
+            ("Ctrl+C", self._dispatch_copy),
+            ("Ctrl+Shift+C", self._dispatch_copy_merged),
+            ("Ctrl+X", self._dispatch_cut),
+            ("Ctrl+V", self._dispatch_paste),
         ]
         for seq, fn in dual_binds:
             sc = QtWidgets.QShortcut(QtGui.QKeySequence(seq), self)
@@ -478,6 +494,267 @@ class MRMainWindow(QtWidgets.QMainWindow):
             self.canvas.fit_to_view()
         elif idx == 1:
             self.retouch_studio.canvas.fit_to_view()
+
+    # ---------------- System Clipboard (Ctrl+C / Ctrl+Shift+C / Ctrl+X / Ctrl+V) & Universal Drag-Drop ----------------
+
+    @staticmethod
+    def _focused_text_editor():
+        fw = QtWidgets.QApplication.focusWidget()
+        if isinstance(fw, (QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)):
+            return fw
+        return None
+
+    def _dispatch_copy(self):
+        ed = self._focused_text_editor()
+        if ed is not None:
+            ed.copy()
+            return
+        idx = self.workspace_stack.currentIndex()
+        s = STRINGS[self.lang]
+        if idx == 0:
+            self.copy_from_drawing(cut=False, merged=False)
+        elif idx == 1:
+            if self.retouch_studio.session.has_image():
+                out = self.retouch_studio.session.develop_full_for_export()
+                if not out.isNull():
+                    QtWidgets.QApplication.clipboard().setImage(out)
+                    self.show_toast(s["toast_clip_copied"])
+        else:
+            frm = self.video_studio.monitor.current_frame()
+            if frm is not None and not frm.isNull():
+                QtWidgets.QApplication.clipboard().setImage(frm.copy())
+                self.show_toast(s["toast_clip_copied"])
+
+    def _dispatch_copy_merged(self):
+        idx = self.workspace_stack.currentIndex()
+        if idx == 0:
+            self.copy_from_drawing(cut=False, merged=True)
+        else:
+            self._dispatch_copy()
+
+    def _dispatch_cut(self):
+        ed = self._focused_text_editor()
+        if ed is not None:
+            if not ed.isReadOnly():
+                ed.cut()
+            return
+        if self.workspace_stack.currentIndex() == 0:
+            self.copy_from_drawing(cut=True, merged=False)
+
+    def _dispatch_paste(self):
+        ed = self._focused_text_editor()
+        if ed is not None:
+            if not ed.isReadOnly():
+                ed.paste()
+            return
+        qimg = self._read_clipboard_qimage()
+        if qimg is None or qimg.isNull():
+            return
+        idx = self.workspace_stack.currentIndex()
+        s = STRINGS[self.lang]
+        if idx == 0:
+            self.paste_into_drawing(qimg)
+        elif idx == 1:
+            self.retouch_studio.load_external_image(qimg, "Clipboard_Photo")
+            self.show_toast(f"{s['toast_clip_pasted']}{qimg.width()}×{qimg.height()}")
+        else:
+            clip = self.video_studio.engine.create_clip_from_qimage(qimg, title="Clipboard_Clip", duration=3.0)
+            self.video_studio.add_clip(clip)
+            self.show_toast(f"{s['toast_clip_pasted']}{clip.title}")
+
+    def copy_from_drawing(self, cut=False, merged=False):
+        if self.document is None:
+            return QtGui.QImage()
+        if self.canvas._tx_active:
+            self.canvas.commit_transform()
+        self.document.recomposite_all()
+        act = self.document.active_layer()
+        src_img = self.document.composite_image if merged else (act.image if act is not None else None)
+        if src_img is None or src_img.isNull():
+            return QtGui.QImage()
+
+        s = STRINGS[self.lang]
+        if self.canvas.has_selection():
+            br = self.canvas.selection_path.boundingRect().toAlignedRect().intersected(
+                QtCore.QRect(0, 0, self.document.width, self.document.height)
+            )
+            if br.isEmpty():
+                return QtGui.QImage()
+            clip_img = QtGui.QImage(br.size(), QtGui.QImage.Format_ARGB32_Premultiplied)
+            clip_img.fill(QtCore.Qt.transparent)
+            p = QtGui.QPainter(clip_img)
+            p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            p.setClipPath(self.canvas.selection_path.translated(-br.left(), -br.top()))
+            p.drawImage(-br.left(), -br.top(), src_img)
+            p.end()
+            self._clip_sel_origin = (br.left(), br.top(), br.width(), br.height())
+            QtWidgets.QApplication.clipboard().setImage(clip_img)
+            if cut and not merged and act is not None and not act.locked:
+                self.canvas.delete_selection_pixels()
+                self.show_toast(s["toast_clip_cut"])
+            else:
+                self.show_toast(s["toast_clip_copied"])
+            return clip_img
+
+        clip_img = src_img.copy()
+        self._clip_sel_origin = (0, 0, clip_img.width(), clip_img.height())
+        QtWidgets.QApplication.clipboard().setImage(clip_img)
+        if cut and not merged and act is not None and not act.locked and not act.is_paper:
+            self.document.push_undo(act)
+            act.image.fill(QtCore.Qt.transparent)
+            self.document.recomposite_all()
+            self._refresh_layers_ui()
+            self.show_toast(s["toast_clip_cut"])
+        else:
+            self.show_toast(s["toast_clip_copied"])
+        return clip_img
+
+    @staticmethod
+    def _read_clipboard_qimage():
+        cb = QtWidgets.QApplication.clipboard()
+        if cb is None:
+            return QtGui.QImage()
+        img = cb.image()
+        if img is not None and not img.isNull():
+            return img.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
+        md = cb.mimeData()
+        if md is not None and md.hasUrls():
+            from .retouch_engine import load_photo_or_raw_qimage
+            for u in md.urls():
+                if u.isLocalFile():
+                    lp = u.toLocalFile()
+                    if lp and os.path.isfile(lp):
+                        q, _is_r = load_photo_or_raw_qimage(lp)
+                        if not q.isNull():
+                            return q.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
+        return QtGui.QImage()
+
+    def paste_into_drawing(self, qimg=None):
+        if self.document is None:
+            return None
+        src = qimg if (qimg is not None and not qimg.isNull()) else self._read_clipboard_qimage()
+        if src is None or src.isNull():
+            return None
+        if self.canvas._tx_active:
+            self.canvas.commit_transform()
+        s = STRINGS[self.lang]
+        lyr_name = f"{s['pasted_layer_prefix']}_{len(self.document.layers)}"
+        lyr = self.document.add_layer("normal", name=lyr_name)
+
+        draw_img = src
+        if (
+            self._clip_sel_origin is not None
+            and self._clip_sel_origin[2] == src.width()
+            and self._clip_sel_origin[3] == src.height()
+            and 0 <= self._clip_sel_origin[0] < self.document.width
+            and 0 <= self._clip_sel_origin[1] < self.document.height
+        ):
+            ox, oy = self._clip_sel_origin[0], self._clip_sel_origin[1]
+        else:
+            if src.width() > self.document.width or src.height() > self.document.height:
+                draw_img = src.scaled(
+                    self.document.width, self.document.height,
+                    QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation,
+                )
+            ox = (self.document.width - draw_img.width()) // 2
+            oy = (self.document.height - draw_img.height()) // 2
+
+        p = QtGui.QPainter(lyr.image)
+        p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+        p.drawImage(ox, oy, draw_img)
+        p.end()
+        self.document.recomposite_all()
+        self._refresh_layers_ui()
+        self.show_toast(s["toast_clip_pasted"] + lyr.name)
+        return lyr
+
+    def import_image_as_layer(self, path):
+        if self.document is None or not path or not os.path.isfile(path):
+            return None
+        from .retouch_engine import load_photo_or_raw_qimage
+        qimg, _is_raw = load_photo_or_raw_qimage(path)
+        if qimg.isNull():
+            return None
+        base_name = os.path.splitext(os.path.basename(path))[0] or "Image_Layer"
+        lyr = self.document.add_layer("normal", name=base_name)
+        draw_img = qimg
+        if qimg.width() > self.document.width or qimg.height() > self.document.height:
+            draw_img = qimg.scaled(
+                self.document.width, self.document.height,
+                QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation,
+            )
+        ox = (self.document.width - draw_img.width()) // 2
+        oy = (self.document.height - draw_img.height()) // 2
+        p = QtGui.QPainter(lyr.image)
+        p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+        p.drawImage(ox, oy, draw_img)
+        p.end()
+        self.document.recomposite_all()
+        self._refresh_layers_ui()
+        return lyr
+
+    def handle_dropped_files(self, paths):
+        """Universal file drag-and-drop dispatcher across Drawing, Retouch, and Video Studio."""
+        valid = [p for p in (paths or []) if p and os.path.isfile(p)]
+        if not valid:
+            return 0
+        s = STRINGS[self.lang]
+        idx = self.workspace_stack.currentIndex()
+        vid_only_exts = {".mrv", ".srt", ".mp4", ".mkv", ".mov", ".webm", ".avi", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".ogg", ".opus"}
+
+        if idx == 2:
+            return self.video_studio.handle_dropped_files(valid)
+
+        if idx == 1:
+            cnt = 0
+            for p in valid:
+                ext = os.path.splitext(p)[1].lower()
+                if ext == ".cube":
+                    if self.retouch_studio.load_cube_lut_path(p):
+                        cnt += 1
+                elif ext in vid_only_exts:
+                    self.top_bar._switch_mode_ui("video")
+                    cnt += self.video_studio.handle_dropped_files([p])
+                else:
+                    self.retouch_studio._on_file_dropped(p)
+                    cnt += 1
+            return cnt
+
+        # Drawing Workspace (idx == 0)
+        vid_batch = []
+        img_layers_added = 0
+        handled = 0
+        for p in valid:
+            ext = os.path.splitext(p)[1].lower()
+            if ext in (".mrp", ".psd"):
+                doc = MRDocument.load_file(p)
+                self._bind_document(doc)
+                self._record_recent_file(p)
+                if ext == ".psd":
+                    self.show_toast(s["toast_psd_loaded"] + os.path.basename(p))
+                handled += 1
+            elif ext in vid_only_exts:
+                vid_batch.append(p)
+            else:
+                if self.import_image_as_layer(p) is not None:
+                    img_layers_added += 1
+                    handled += 1
+
+        if img_layers_added > 0:
+            self.show_toast(f"{s['toast_dropped_layers']}{img_layers_added}")
+        if vid_batch:
+            self.top_bar._switch_mode_ui("video")
+            handled += self.video_studio.handle_dropped_files(vid_batch)
+        return handled
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        urls = [u.toLocalFile() for u in event.mimeData().urls() if u.isLocalFile()]
+        if urls and self.handle_dropped_files(urls) > 0:
+            event.acceptProposedAction()
 
     def switch_workspace_mode(self, mode):
         if mode == "retouch":
@@ -1017,6 +1294,16 @@ class MRMainWindow(QtWidgets.QMainWindow):
                 key = "toast_psd_saved" if path.lower().endswith(".psd") else "toast_exported"
                 self.show_toast(s[key] + os.path.basename(path))
 
+    def open_slicer_export_dialog(self):
+        if self.document is None:
+            return
+        if self.canvas._tx_active:
+            self.canvas.commit_transform()
+        self.document.recomposite_all()
+        dlg = MRSlicerExportDialog(self.document.composite_image.copy(), lang=self.lang, parent=self)
+        if dlg.exec_() == QtWidgets.QDialog.Accepted and dlg.exported_paths:
+            self.show_toast(f"{STRINGS[self.lang]['toast_sliced_done']}{len(dlg.exported_paths)}")
+
     def do_undo(self):
         idx = self.workspace_stack.currentIndex()
         if idx == 1:
@@ -1122,6 +1409,14 @@ class MRMainWindow(QtWidgets.QMainWindow):
         idx = self._display_row_to_doc_idx(row)
         if self.document is not None and idx >= 0:
             self.document.set_active_index(idx)
+
+    def reorder_display_row(self, src_row, dst_row):
+        if self.document is None:
+            return
+        src_idx = self._display_row_to_doc_idx(src_row)
+        dst_idx = self._display_row_to_doc_idx(dst_row)
+        if src_idx >= 0 and dst_idx >= 0:
+            self.document.reorder_layer(src_idx, dst_idx)
 
     def toggle_vis_display_row(self, row):
         idx = self._display_row_to_doc_idx(row)
@@ -2910,6 +3205,273 @@ def _run_automated_verify(win, splash, verify_dir):
         win.document.modified = False
         ux_close_guard_ok = bool(clean_guard and dirty_guard)
 
+        # ==============================================================================================
+        # v5 Everyday Muscle-Memory & Creative Workflow Suite Verification (Clipboard, Drag-Drop,
+        # Ctrl+T 360° Free Rotation + In-Canvas C Liquify + Layer Drag-Reorder, Video Direct PiP/Sub Drag,
+        # and Social/Webtoon Presets + Multi-Grid/Webtoon Slicer Export!)
+        # ==============================================================================================
+
+        # (W1) System Clipboard Interoperability (Ctrl+C / Ctrl+Shift+C / Ctrl+X / Ctrl+V across Draw, Retouch, Video)
+        win.top_bar._switch_mode_ui("draw")
+        win._new_default_canvas(900, 1200)
+        act_c = win.document.active_layer()
+        p_cb = QtGui.QPainter(act_c.image)
+        p_cb.fillRect(200, 220, 140, 120, QtGui.QColor("#E63956"))
+        p_cb.end()
+        win.document.recomposite_all()
+        sel_cb = QtGui.QPainterPath()
+        sel_cb.addRect(200.0, 220.0, 140.0, 120.0)
+        win.canvas.set_selection_path(sel_cb)
+
+        cut_img = win.copy_from_drawing(cut=True, merged=False)
+        cut_cleared_ok = (QtGui.qAlpha(act_c.image.pixel(260, 270)) == 0)
+        win.canvas.clear_selection()
+        pasted_lyr = win.paste_into_drawing()
+        pasted_in_place_ok = (
+            pasted_lyr is not None
+            and QtGui.QColor.fromRgba(pasted_lyr.image.pixel(260, 270)).red() > 200
+            and QtGui.qAlpha(pasted_lyr.image.pixel(50, 50)) == 0
+        )
+        merged_cb_img = win.copy_from_drawing(cut=False, merged=True)
+        merged_cb_ok = (not merged_cb_img.isNull() and merged_cb_img.width() == 900 and merged_cb_img.height() == 1200)
+
+        # Paste into Retouch & Video from system clipboard
+        win.top_bar._switch_mode_ui("retouch")
+        win._dispatch_paste()
+        ret_cb_paste_ok = (rs.session.has_image() and rs.session.base_image.width() == 900)
+        win._dispatch_copy()
+        win.top_bar._switch_mode_ui("video")
+        pre_v_cnt = len(vs.clips)
+        win._dispatch_paste()
+        vid_cb_paste_ok = (len(vs.clips) == pre_v_cnt + 1)
+        workflow_clipboard_ok = bool(
+            not cut_img.isNull()
+            and cut_cleared_ok
+            and pasted_in_place_ok
+            and merged_cb_ok
+            and ret_cb_paste_ok
+            and vid_cb_paste_ok
+        )
+
+        # (W2) Universal File Drag-and-Drop (Drawing image layer drop + Video media/BGM/SRT drop)
+        drop_png = os.path.join(verify_dir, "_tmp_drop_sticker.png")
+        extra_tmp.append(drop_png)
+        d_img = QtGui.QImage(320, 240, QtGui.QImage.Format_ARGB32_Premultiplied)
+        d_img.fill(QtGui.QColor("#29A8FF"))
+        d_img.save(drop_png, "PNG")
+
+        win.top_bar._switch_mode_ui("draw")
+        n_before_drop = len(win.document.layers)
+        dropped_draw_cnt = win.handle_dropped_files([drop_png])
+        draw_drop_ok = (dropped_draw_cnt == 1 and len(win.document.layers) == n_before_drop + 1)
+        win.do_undo()
+        draw_drop_undo_ok = (len(win.document.layers) == n_before_drop)
+
+        win.top_bar._switch_mode_ui("video")
+        v_before_drop = len(vs.clips)
+        dropped_vid_cnt = win.handle_dropped_files([drop_png, bgm_wav, srt_path])
+        vid_drop_ok = (dropped_vid_cnt >= 2 and len(vs.clips) == v_before_drop + 1 and vs.bgm_path == bgm_wav)
+        workflow_drag_drop_ok = bool(draw_drop_ok and draw_drop_undo_ok and vid_drop_ok)
+
+        # (W3) Drawing Ctrl+T 360° Free Rotation Handle + In-Canvas Native C Liquify Push ('Q') + Layer Drag-Reorder
+        win.top_bar._switch_mode_ui("draw")
+        win.apply_language("zh")
+        win._new_default_canvas(1500, 2100)
+        win.canvas.fit_to_view()
+        tx_lyr = win.document.active_layer()
+        p_tx = QtGui.QPainter(tx_lyr.image)
+        p_tx.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p_tx.setPen(QtCore.Qt.NoPen)
+        p_tx.setBrush(QtGui.QColor("#2068D8"))
+        p_tx.drawRoundedRect(QtCore.QRectF(450.0, 860.0, 600.0, 180.0), 22.0, 22.0)
+        p_tx.setBrush(QtGui.QColor("#FFD452"))
+        p_tx.drawEllipse(QtCore.QPointF(540.0, 950.0), 46.0, 46.0)
+        p_tx.end()
+        win.document.recomposite_all()
+
+        win.select_tool("transform")
+        win.canvas._tx_angle_deg = 28.0
+        win.canvas._render_active_transform_preview(tx_lyr)
+        win.toast_lbl.hide()
+        v5_draw_tx_zh_png = os.path.join(verify_dir, "mr_v5_draw_tx_rot_zh.png")
+        v5_draw_tx_en_png = os.path.join(verify_dir, "mr_v5_draw_tx_rot_en.png")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(30)
+        win.grab().save(v5_draw_tx_zh_png)
+        win.apply_language("en")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(30)
+        win.grab().save(v5_draw_tx_en_png)
+        win.apply_language("zh")
+
+        win.canvas.commit_transform()
+        # At +28 deg around center (750, 950), right end (980, 950) rotates down toward y ~ 950 + 230*sin(28°) ≈ 1058!
+        rot_pixel_moved_ok = (QtGui.qAlpha(tx_lyr.image.pixel(950, 1055)) > 140)
+        win.do_undo()
+        undone_tx_img = win.document.active_layer().image
+        rot_undo_ok = (QtGui.qAlpha(undone_tx_img.pixel(950, 1055)) == 0 and QtGui.qAlpha(undone_tx_img.pixel(950, 950)) > 200)
+
+        # Native C 4-channel Liquify Push on transparent ink layer
+        liq_lyr = win.document.add_layer("ink", name="Liquify_Ink_Test")
+        p_lq = QtGui.QPainter(liq_lyr.image)
+        p_lq.fillRect(600, 680, 300, 26, QtGui.QColor("#141518"))
+        p_lq.end()
+        win.document.recomposite_all()
+        win.select_tool("liquify")
+        win.set_brush_size(140)
+        win.canvas._apply_liquify_segment(liq_lyr, QtCore.QPointF(750.0, 690.0), QtCore.QPointF(750.0, 770.0))
+        # Center of horizontal line at x=750 (originally y=680..705) was pushed downward into y=720..774 with crisp alpha!
+        liq_pushed_alpha = max(QtGui.qAlpha(liq_lyr.image.pixel(750, yy)) for yy in range(720, 775))
+        liq_vacated_alpha = QtGui.qAlpha(liq_lyr.image.pixel(750, 684))
+        liquify_4ch_ok = (liq_pushed_alpha > 120 and liq_vacated_alpha < 80)
+
+        # Layer Drag-and-Drop Reordering (move top display row 0 down to display row 2, keeping Paper at doc index 0)
+        top_uid_before = win.document.layers[-1].uid
+        paper_uid = win.document.layers[0].uid
+        win.reorder_display_row(0, 2)
+        layer_drag_reorder_ok = (
+            win.document.layers[0].uid == paper_uid
+            and win.document.layers[-3].uid == top_uid_before
+        )
+        draw_tx_liq_reorder_ok = bool(rot_pixel_moved_ok and rot_undo_ok and liquify_4ch_ok and layer_drag_reorder_ok)
+
+        # (W4) Video Monitor Direct Mouse Drag & Corner Resize of V2 PiP Stickers and Subtitles
+        win.top_bar._switch_mode_ui("video")
+        vs.set_monitor_canvas_mode("preview")
+        vs.clear_timeline()
+        v_clip = vs.engine.create_clip_from_qimage(d_img, title="Monitor_Drag_Base", duration=3.0)
+        vs.add_clip(v_clip)
+        pip_m = vs.engine.probe_pip_media(drop_png, start_time=0.0)
+        pip_m.scale_pct = 28
+        vs.add_pip_overlay(pip_m)
+        t1_m = vs.add_t1_subtitle_at_playhead(text="可直接拖拽的字幕台词", start_time=0.0, duration=3.0)
+        vs._global_time = 0.4
+        vs._sync_all_views()
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+        vs.monitor.repaint()
+
+        vid_direct_manip_ok = False
+        if vs.monitor._drawn_pips and vs.monitor._drawn_subs:
+            _p_obj, p_rect = vs.monitor._drawn_pips[-1]
+            dest_r = vs.monitor._last_dest
+            # 1) Drag PiP body to upper-left quadrant
+            p_center = p_rect.center().toPoint()
+            p_target = QtCore.QPoint(int(dest_r.left() + dest_r.width() * 0.28), int(dest_r.top() + dest_r.height() * 0.32))
+            QtWidgets.QApplication.sendEvent(
+                vs.monitor,
+                QtGui.QMouseEvent(QtCore.QEvent.MouseButtonPress, p_center, QtCore.Qt.LeftButton, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier),
+            )
+            QtWidgets.QApplication.sendEvent(
+                vs.monitor,
+                QtGui.QMouseEvent(QtCore.QEvent.MouseMove, p_target, QtCore.Qt.NoButton, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier),
+            )
+            QtWidgets.QApplication.sendEvent(
+                vs.monitor,
+                QtGui.QMouseEvent(QtCore.QEvent.MouseButtonRelease, p_target, QtCore.Qt.LeftButton, QtCore.Qt.NoButton, QtCore.Qt.NoModifier),
+            )
+            vs.monitor.repaint()
+            # 2) Drag PiP bottom-right corner grip to resize larger
+            _p_obj2, p_rect2 = vs.monitor._drawn_pips[-1]
+            br_pt = p_rect2.bottomRight().toPoint()
+            br_out = QtCore.QPoint(br_pt.x() + int(dest_r.width() * 0.12), br_pt.y() + int(dest_r.height() * 0.10))
+            QtWidgets.QApplication.sendEvent(
+                vs.monitor,
+                QtGui.QMouseEvent(QtCore.QEvent.MouseButtonPress, br_pt, QtCore.Qt.LeftButton, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier),
+            )
+            QtWidgets.QApplication.sendEvent(
+                vs.monitor,
+                QtGui.QMouseEvent(QtCore.QEvent.MouseMove, br_out, QtCore.Qt.NoButton, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier),
+            )
+            QtWidgets.QApplication.sendEvent(
+                vs.monitor,
+                QtGui.QMouseEvent(QtCore.QEvent.MouseButtonRelease, br_out, QtCore.Qt.LeftButton, QtCore.Qt.NoButton, QtCore.Qt.NoModifier),
+            )
+            vs.monitor.repaint()
+            # 3) Drag T1 Subtitle pill to upper third
+            _s_obj, s_rect = vs.monitor._drawn_subs[-1]
+            s_center = s_rect.center().toPoint()
+            s_target = QtCore.QPoint(int(dest_r.left() + dest_r.width() * 0.60), int(dest_r.top() + dest_r.height() * 0.24))
+            QtWidgets.QApplication.sendEvent(
+                vs.monitor,
+                QtGui.QMouseEvent(QtCore.QEvent.MouseButtonPress, s_center, QtCore.Qt.LeftButton, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier),
+            )
+            QtWidgets.QApplication.sendEvent(
+                vs.monitor,
+                QtGui.QMouseEvent(QtCore.QEvent.MouseMove, s_target, QtCore.Qt.NoButton, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier),
+            )
+            QtWidgets.QApplication.sendEvent(
+                vs.monitor,
+                QtGui.QMouseEvent(QtCore.QEvent.MouseButtonRelease, s_target, QtCore.Qt.LeftButton, QtCore.Qt.NoButton, QtCore.Qt.NoModifier),
+            )
+            sub_png_custom = vs.engine.render_t1_subtitle_png(t1_m, 640, 360)
+            if sub_png_custom:
+                extra_tmp.append(sub_png_custom)
+            vid_direct_manip_ok = bool(
+                pip_m.custom_x is not None
+                and abs(pip_m.custom_x - 0.28) < 0.08
+                and pip_m.scale_pct > 32
+                and t1_m.sub_custom_y is not None
+                and abs(t1_m.sub_custom_y - 0.24) < 0.08
+                and sub_png_custom
+                and os.path.exists(sub_png_custom)
+            )
+
+        # (W5) Social / Webtoon Canvas Presets + 3x3 9-Grid & Webtoon Long-Strip Slicer Export
+        win.top_bar._switch_mode_ui("draw")
+        new_dlg = MRNewCanvasDialog(lang="zh", parent=win)
+        # Index 3 = Xiaohongshu 1620x2160, Index 4 = Webtoon 1080x3840
+        new_dlg.radios[3][0].setChecked(True)
+        xhs_wh = new_dlg.selected_dimensions()
+        new_dlg.radios[4][0].setChecked(True)
+        wt_wh = new_dlg.selected_dimensions()
+        new_dlg.spin_w.setValue(1440)
+        new_dlg.spin_h.setValue(2560)
+        custom_wh = new_dlg.selected_dimensions()
+        new_dlg.close()
+
+        slice_dlg = MRSlicerExportDialog(win.document.composite_image.copy(), lang="zh", parent=win)
+        slice_dlg.show()
+        v5_slicer_zh_png = os.path.join(verify_dir, "mr_v5_slicer_newcanvas_zh.png")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(30)
+        slice_dlg.grab().save(v5_slicer_zh_png)
+        slice_dlg.close()
+
+        slice_tmp_dir = os.path.join(verify_dir, "_tmp_slices_v5")
+        grid9_files = slice_qimage_to_folder(win.document.composite_image, slice_tmp_dir, prefix="grid9", mode="grid_3x3", fmt="PNG")
+        wt_src = QtGui.QImage(1080, 3840, QtGui.QImage.Format_RGB32)
+        wt_src.fill(QtGui.QColor("#F4F7FC"))
+        wt_files = slice_qimage_to_folder(wt_src, slice_tmp_dir, prefix="webtoon", mode="webtoon_v", slice_height=1600, fmt="JPG")
+        grid9_area = sum(QtGui.QImage(fp).width() * QtGui.QImage(fp).height() for fp in grid9_files)
+        wt_heights = [QtGui.QImage(fp).height() for fp in wt_files]
+        slicer_presets_ok = bool(
+            xhs_wh == (1620, 2160)
+            and wt_wh == (1080, 3840)
+            and custom_wh == (1440, 2560)
+            and len(grid9_files) == 9
+            and grid9_area == (win.document.width * win.document.height)
+            and len(wt_files) == 3
+            and sum(wt_heights) == 3840
+        )
+        for fp in (*grid9_files, *wt_files):
+            try:
+                if os.path.exists(fp):
+                    os.remove(fp)
+            except OSError:
+                pass
+        try:
+            if os.path.isdir(slice_tmp_dir):
+                os.rmdir(slice_tmp_dir)
+        except OSError:
+            pass
+        win.document.modified = False
+        rs.session.modified = False
+        vs.modified = False
+
         # Clean up temporary test media files automatically so zero test media clutter remains!
         rs.session.clear_image()
         for tmp_f in (out_mp4, out_gif, out_trim, bgm_wav, srt_path, mrv_path, mrp_test, ret_export_png, *extra_tmp):
@@ -3077,6 +3639,16 @@ def _run_automated_verify(win, splash, verify_dir):
                     "ux_spring_loaded_eraser_ok": ux_spring_eraser_ok,
                     "ux_unsaved_close_guard_ok": ux_close_guard_ok,
                     "v4_shortcuts_screenshot_saved": os.path.exists(v4_shortcuts_zh_png),
+                    "workflow_clipboard_copy_cut_paste_ok": workflow_clipboard_ok,
+                    "workflow_drag_drop_draw_and_video_ok": workflow_drag_drop_ok,
+                    "draw_transform_rotate_liquify_layer_drag_ok": draw_tx_liq_reorder_ok,
+                    "video_monitor_direct_pip_and_sub_drag_ok": vid_direct_manip_ok,
+                    "export_social_presets_and_grid_webtoon_slicer_ok": slicer_presets_ok,
+                    "v5_screenshots_saved": (
+                        os.path.exists(v5_draw_tx_zh_png)
+                        and os.path.exists(v5_draw_tx_en_png)
+                        and os.path.exists(v5_slicer_zh_png)
+                    ),
                 },
                 f,
                 indent=2,

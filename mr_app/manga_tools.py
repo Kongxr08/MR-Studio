@@ -824,3 +824,211 @@ class MRReferencePinboard(QtWidgets.QDialog):
             else "Click or drop a reference image here\nLeft-click anywhere to sample color to brush"
         )
         self.view.update()
+
+
+def compute_slice_rects(width, height, mode="grid_3x3", slice_height=1600):
+    """Computes exact pixel-aligned QRect tiles for 3x3 9-Grid, 2x2 4-Grid, or Webtoon vertical strip pages."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    rects = []
+    if mode in ("grid_3x3", "grid_2x2"):
+        n = 3 if mode == "grid_3x3" else 2
+        xs = [int(round(i * w / float(n))) for i in range(n + 1)]
+        ys = [int(round(j * h / float(n))) for j in range(n + 1)]
+        for r in range(n):
+            for c in range(n):
+                rw = max(1, xs[c + 1] - xs[c])
+                rh = max(1, ys[r + 1] - ys[r])
+                rects.append(QtCore.QRect(xs[c], ys[r], rw, rh))
+    else:
+        sh = max(120, int(slice_height))
+        y = 0
+        while y < h:
+            rh = min(sh, h - y)
+            # Absorb tiny trailing remainder (<20% of page height) into final page if small
+            if h - (y + rh) > 0 and (h - (y + rh)) < max(48, int(sh * 0.14)):
+                rh = h - y
+            rects.append(QtCore.QRect(0, y, w, rh))
+            y += rh
+    return rects
+
+
+def slice_qimage_to_folder(qimg, out_dir, prefix="mr_slice", mode="grid_3x3", slice_height=1600, fmt="PNG"):
+    """Slices a QImage into 3x3 9-grid, 2x2 4-grid, or Webtoon vertical pages and writes numbered files."""
+    if qimg is None or qimg.isNull():
+        return []
+    os.makedirs(out_dir, exist_ok=True)
+    rects = compute_slice_rects(qimg.width(), qimg.height(), mode=mode, slice_height=slice_height)
+    is_jpg = str(fmt).upper() in ("JPG", "JPEG")
+    ext = ".jpg" if is_jpg else ".png"
+    safe_pre = (prefix or "mr_slice").strip() or "mr_slice"
+    saved = []
+    for idx, r in enumerate(rects, start=1):
+        tile = qimg.copy(r)
+        if is_jpg:
+            rgb = QtGui.QImage(tile.size(), QtGui.QImage.Format_RGB32)
+            rgb.fill(QtGui.QColor("#FFFFFF"))
+            qp = QtGui.QPainter(rgb)
+            qp.drawImage(0, 0, tile)
+            qp.end()
+            out_p = os.path.join(out_dir, f"{safe_pre}_{idx:02d}{ext}")
+            rgb.save(out_p, "JPG", 96)
+        else:
+            out_p = os.path.join(out_dir, f"{safe_pre}_{idx:02d}{ext}")
+            tile.save(out_p, "PNG")
+        if os.path.exists(out_p):
+            saved.append(out_p)
+    return saved
+
+
+class MRSlicerExportDialog(QtWidgets.QDialog):
+    """Social 9-Grid / 4-Grid & Webtoon Long-Strip Slicer Dialog with live dashed cut-line preview."""
+
+    def __init__(self, composite_qimg, lang="zh", parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(self.windowFlags() & ~QtCore.Qt.WindowContextHelpButtonHint)
+        self._img = composite_qimg
+        self.lang = lang
+        self.exported_paths = []
+        s = STRINGS[lang]
+        self.setWindowTitle(s["slice_dlg_title"])
+        self.setFixedWidth(512)
+        self.setStyleSheet(
+            "QDialog { background-color: #171B24; color: #E6EEF9; }"
+            "QLabel { color: #DCE5F4; font-size: 11px; }"
+            "QComboBox, QSpinBox, QLineEdit { background-color: #10141C; color: #F0F5FF; "
+            "border: 1px solid #313D52; border-radius: 5px; padding: 5px 8px; font-size: 11px; }"
+            "QPushButton { background-color: #262F3F; color: #E6EEF9; border: 1px solid #3A475E; "
+            "border-radius: 5px; padding: 7px 14px; font-size: 11px; font-weight: bold; }"
+            "QPushButton#primary { background-color: #1F578F; border-color: #4696E6; color: #FFFFFF; }"
+            "QPushButton#primary:hover { background-color: #286EB3; }"
+        )
+
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        body = QtWidgets.QHBoxLayout()
+        body.setSpacing(14)
+
+        self.lbl_prev = QtWidgets.QLabel()
+        self.lbl_prev.setFixedSize(172, 224)
+        self.lbl_prev.setAlignment(QtCore.Qt.AlignCenter)
+        self.lbl_prev.setStyleSheet("background-color: #0E1118; border: 1px solid #2B3548; border-radius: 6px;")
+        body.addWidget(self.lbl_prev)
+
+        form = QtWidgets.QVBoxLayout()
+        form.setSpacing(7)
+
+        form.addWidget(QtWidgets.QLabel(s["slice_mode_lbl"]))
+        self.cmb_mode = QtWidgets.QComboBox()
+        self.cmb_mode.addItem(s["slice_mode_9"], "grid_3x3")
+        self.cmb_mode.addItem(s["slice_mode_4"], "grid_2x2")
+        self.cmb_mode.addItem(s["slice_mode_webtoon"], "webtoon_v")
+        self.cmb_mode.currentIndexChanged.connect(self._refresh_preview)
+        form.addWidget(self.cmb_mode)
+
+        self.lbl_sh = QtWidgets.QLabel(s["slice_height_lbl"])
+        self.spin_sh = QtWidgets.QSpinBox()
+        self.spin_sh.setRange(200, 8192)
+        self.spin_sh.setSingleStep(100)
+        self.spin_sh.setValue(1600)
+        self.spin_sh.setSuffix(" px")
+        self.spin_sh.valueChanged.connect(self._refresh_preview)
+        form.addWidget(self.lbl_sh)
+        form.addWidget(self.spin_sh)
+
+        row_fp = QtWidgets.QHBoxLayout()
+        row_fp.setSpacing(6)
+        col_f = QtWidgets.QVBoxLayout()
+        col_f.addWidget(QtWidgets.QLabel(s["slice_fmt_lbl"]))
+        self.cmb_fmt = QtWidgets.QComboBox()
+        self.cmb_fmt.addItem("PNG (无损高清)" if lang == "zh" else "PNG (Lossless)", "PNG")
+        self.cmb_fmt.addItem("JPG (96% 轻量)" if lang == "zh" else "JPG (96%)", "JPG")
+        col_f.addWidget(self.cmb_fmt)
+
+        col_p = QtWidgets.QVBoxLayout()
+        col_p.addWidget(QtWidgets.QLabel(s["slice_prefix_lbl"]))
+        self.edit_prefix = QtWidgets.QLineEdit("mr_slice")
+        col_p.addWidget(self.edit_prefix)
+        row_fp.addLayout(col_f, 1)
+        row_fp.addLayout(col_p, 1)
+        form.addLayout(row_fp)
+
+        self.lbl_summary = QtWidgets.QLabel("")
+        self.lbl_summary.setWordWrap(True)
+        self.lbl_summary.setStyleSheet("color: #7CC4FF; font-size: 11px; font-weight: bold;")
+        form.addWidget(self.lbl_summary)
+        form.addStretch(1)
+        body.addLayout(form, 1)
+        root.addLayout(body)
+
+        btns = QtWidgets.QHBoxLayout()
+        btns.addStretch(1)
+        btn_cancel = QtWidgets.QPushButton(s["dlg_cancel"])
+        btn_ok = QtWidgets.QPushButton(s["slice_export_btn"])
+        btn_ok.setObjectName("primary")
+        btn_cancel.clicked.connect(self.reject)
+        btn_ok.clicked.connect(self._choose_dir_and_export)
+        btns.addWidget(btn_cancel)
+        btns.addWidget(btn_ok)
+        root.addLayout(btns)
+        self._refresh_preview()
+
+    def _refresh_preview(self):
+        mode = self.cmb_mode.currentData() or "grid_3x3"
+        is_wt = (mode == "webtoon_v")
+        self.lbl_sh.setEnabled(is_wt)
+        self.spin_sh.setEnabled(is_wt)
+
+        if self._img is None or self._img.isNull():
+            return
+        w, h = self._img.width(), self._img.height()
+        rects = compute_slice_rects(w, h, mode=mode, slice_height=self.spin_sh.value())
+        s = STRINGS[self.lang]
+        self.lbl_summary.setText(s["slice_preview_fmt"].format(w=w, h=h, n=len(rects)))
+
+        pm = QtGui.QPixmap(164, 216)
+        pm.fill(QtGui.QColor("#0E1118"))
+        p = QtGui.QPainter(pm)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
+        sc = min(152.0 / max(1, w), 204.0 / max(1, h))
+        dw, dh = max(4, int(round(w * sc))), max(4, int(round(h * sc)))
+        ox, oy = (164 - dw) // 2, (216 - dh) // 2
+        p.drawImage(QtCore.QRect(ox, oy, dw, dh), self._img)
+        p.setPen(QtGui.QPen(QtGui.QColor("#3CE8FF"), 1.5, QtCore.Qt.DashLine))
+        p.setBrush(QtCore.Qt.NoBrush)
+        for idx, r in enumerate(rects, start=1):
+            tr = QtCore.QRectF(ox + r.x() * sc, oy + r.y() * sc, r.width() * sc, r.height() * sc)
+            p.drawRect(tr)
+            if tr.width() >= 22 and tr.height() >= 18:
+                f = QtGui.QFont("Segoe UI", 8)
+                f.setBold(True)
+                p.setFont(f)
+                badge = QtCore.QRectF(tr.left() + 3, tr.top() + 3, 18, 14)
+                p.fillRect(badge, QtGui.QColor(12, 18, 28, 195))
+                p.setPen(QtGui.QColor("#82D8FF"))
+                p.drawText(badge, QtCore.Qt.AlignCenter, f"{idx:02d}")
+                p.setPen(QtGui.QPen(QtGui.QColor("#3CE8FF"), 1.5, QtCore.Qt.DashLine))
+        p.end()
+        self.lbl_prev.setPixmap(pm)
+
+    def _choose_dir_and_export(self):
+        out_dir = QtWidgets.QFileDialog.getExistingDirectory(
+            self,
+            STRINGS[self.lang]["slice_export_btn"],
+            os.path.join(os.path.expanduser("~"), "Pictures"),
+        )
+        if not out_dir:
+            return
+        self.exported_paths = slice_qimage_to_folder(
+            self._img,
+            out_dir,
+            prefix=self.edit_prefix.text().strip() or "mr_slice",
+            mode=self.cmb_mode.currentData() or "grid_3x3",
+            slice_height=self.spin_sh.value(),
+            fmt=self.cmb_fmt.currentData() or "PNG",
+        )
+        if self.exported_paths:
+            self.accept()

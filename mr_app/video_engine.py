@@ -212,6 +212,8 @@ class VideoClipItem:
         sub_style="classic",
         sub_pos="bottom",    # "bottom", "center", "top"
         sub_box=True,
+        sub_custom_x=None,
+        sub_custom_y=None,
         # Audio
         has_audio=False,
         volume=1.0,
@@ -307,6 +309,8 @@ class VideoClipItem:
         self.sub_style = sub_style or "classic"
         self.sub_pos = sub_pos
         self.sub_box = bool(sub_box)
+        self.sub_custom_x = float(sub_custom_x) if sub_custom_x is not None else None
+        self.sub_custom_y = float(sub_custom_y) if sub_custom_y is not None else None
 
         self.has_audio = bool(has_audio)
         self.volume = float(volume)
@@ -610,6 +614,8 @@ class VideoClipItem:
             "sub_style": self.sub_style,
             "sub_pos": self.sub_pos,
             "sub_box": self.sub_box,
+            "sub_custom_x": self.sub_custom_x,
+            "sub_custom_y": self.sub_custom_y,
             "has_audio": self.has_audio,
             "volume": self.volume,
             "muted": self.muted,
@@ -672,6 +678,8 @@ class PiPOverlayItem:
         kf_end_y=0.44,
         kf_end_scale=1.15,
         kf_end_opacity=1.0,
+        custom_x=None,
+        custom_y=None,
     ):
         self.uid = uuid.uuid4().hex[:10]
         self.source_path = source_path
@@ -692,6 +700,8 @@ class PiPOverlayItem:
         self.kf_end_y = max(0.0, min(1.0, float(kf_end_y)))
         self.kf_end_scale = max(0.2, min(2.0, float(kf_end_scale)))
         self.kf_end_opacity = max(0.0, min(1.0, float(kf_end_opacity)))
+        self.custom_x = max(0.0, min(1.0, float(custom_x))) if custom_x is not None else None
+        self.custom_y = max(0.0, min(1.0, float(custom_y))) if custom_y is not None else None
 
     def to_dict(self):
         return {
@@ -712,6 +722,8 @@ class PiPOverlayItem:
             "kf_end_y": self.kf_end_y,
             "kf_end_scale": self.kf_end_scale,
             "kf_end_opacity": self.kf_end_opacity,
+            "custom_x": self.custom_x,
+            "custom_y": self.custom_y,
         }
 
     def clone(self):
@@ -737,6 +749,8 @@ class SubtitleSegmentItem:
         sub_style="classic",
         sub_pos="bottom",
         sub_box=True,
+        sub_custom_x=None,
+        sub_custom_y=None,
     ):
         self.uid = uuid.uuid4().hex[:10]
         self.text = text or ""
@@ -750,6 +764,8 @@ class SubtitleSegmentItem:
         self.sub_style = sub_style or "classic"
         self.sub_pos = sub_pos if sub_pos in ("bottom", "center", "top") else "bottom"
         self.sub_box = bool(sub_box)
+        self.sub_custom_x = float(sub_custom_x) if sub_custom_x is not None else None
+        self.sub_custom_y = float(sub_custom_y) if sub_custom_y is not None else None
 
     def to_dict(self):
         return {
@@ -764,6 +780,8 @@ class SubtitleSegmentItem:
             "sub_style": self.sub_style,
             "sub_pos": self.sub_pos,
             "sub_box": self.sub_box,
+            "sub_custom_x": self.sub_custom_x,
+            "sub_custom_y": self.sub_custom_y,
         }
 
     def clone(self):
@@ -1219,13 +1237,19 @@ class MRVideoEngine:
             tw = fm.horizontalAdvance(text)
         th = fm.height()
 
-        cx = width / 2.0
-        if clip.sub_pos == "top":
-            cy = max(th + 24.0, height * 0.11)
-        elif clip.sub_pos == "center":
-            cy = height * 0.50
+        scx = getattr(clip, "sub_custom_x", None)
+        scy = getattr(clip, "sub_custom_y", None)
+        if scx is not None and scy is not None:
+            cx = max(tw * 0.5 + 22.0, min(width - tw * 0.5 - 22.0, width * float(scx)))
+            cy = max(th * 0.6 + 12.0, min(height - th * 0.6 - 12.0, height * float(scy)))
         else:
-            cy = height - max(th + 22.0, height * 0.085)
+            cx = width / 2.0
+            if clip.sub_pos == "top":
+                cy = max(th + 24.0, height * 0.11)
+            elif clip.sub_pos == "center":
+                cy = height * 0.50
+            else:
+                cy = height - max(th + 22.0, height * 0.085)
 
         pill = QtCore.QRectF(cx - tw / 2.0 - 20.0, cy - th / 2.0 - 8.0, tw + 40.0, th + 16.0)
         if clip.sub_box:
@@ -1561,6 +1585,8 @@ class MRVideoEngine:
             sub_style=getattr(seg, "sub_style", "classic"),
             sub_pos=seg.sub_pos,
             sub_box=seg.sub_box,
+            sub_custom_x=getattr(seg, "sub_custom_x", None),
+            sub_custom_y=getattr(seg, "sub_custom_y", None),
         )
         return self.render_styled_subtitle_png(dummy, width, height)
 
@@ -2029,12 +2055,18 @@ class MRVideoEngine:
 
                         wv = str(pw) if ph else "w"
                         hv = str(ph) if ph else "h"
-                        bx, by = {
-                            "br": (f"W-{wv}-28", f"H-{hv}-28"),
-                            "tr": (f"W-{wv}-28", "28"),
-                            "tl": ("28", "28"),
-                            "center": (f"(W-{wv})/2", f"(H-{hv})/2"),
-                        }.get(pip.position, (f"W-{wv}-28", f"H-{hv}-28"))
+                        pcx = getattr(pip, "custom_x", None)
+                        pcy = getattr(pip, "custom_y", None)
+                        if pcx is not None and pcy is not None:
+                            bx = f"(W*{float(pcx):.4f}-({wv})/2)"
+                            by = f"(H*{float(pcy):.4f}-({hv})/2)"
+                        else:
+                            bx, by = {
+                                "br": (f"W-{wv}-28", f"H-{hv}-28"),
+                                "tr": (f"W-{wv}-28", "28"),
+                                "tl": ("28", "28"),
+                                "center": (f"(W-{wv})/2", f"(H-{hv})/2"),
+                            }.get(pip.position, (f"W-{wv}-28", f"H-{hv}-28"))
                         dx_e, dy_e = pip_keyframe_ffmpeg_exprs(anim, t0)
                         x_expr = f"{bx}+({dx_e})-{pad_x}"
                         y_expr = f"{by}+({dy_e})-{pad_y}"

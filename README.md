@@ -1,8 +1,20 @@
 # MR Studio — 漫画绘制 · 暗房修图 · 多轨剪辑三合一独立桌面工坊
 
-**MR Studio (`MR.exe`)** 是一款面向漫画创作、插画渲染、照片暗房精修与动态漫多轨视频剪辑的 **100% 独立 Windows 桌面应用**（支持一键中/英双语切换，零外部依赖，v4.0.0 通过 **97/97** 项全量端到端自动化验证）。
+**MR Studio (`MR.exe`)** 是一款面向漫画创作、插画渲染、照片暗房精修与动态漫多轨视频剪辑的 **100% 独立 Windows 桌面应用**（支持一键中/英双语切换，零外部依赖，v5.0.0 通过 **103/103** 项全量端到端自动化验证）。
 
-> **直接下载绿色便携版（推荐）**：前往本仓库右侧 **[Releases v4.0.0](https://github.com/Kongxr08/MR-Studio/releases/tag/v4.0.0)** 下载 [`MR-Portable-Win64-v4.0.0.tar.xz`](https://github.com/Kongxr08/MR-Studio/releases/download/v4.0.0/MR-Portable-Win64-v4.0.0.tar.xz)（约 45 MB，Windows 11 右键直接解压，Windows 10 可运行自带命令 `tar -xf MR-Portable-Win64-v4.0.0.tar.xz` 或使用 7-Zip/WinRAR 解压），解压后直接双击 **`MR-Studio\MR.exe`** 即可运行（已内置精简 Python 3.13、PyQt5/Qt5、16 线程并行原生 C 加速库 `mr_retouch_dsp_v8.dll` 与 FFmpeg，无需安装任何环境）。
+> **直接下载绿色便携版（推荐）**：前往本仓库右侧 **[Releases v5.0.0](https://github.com/Kongxr08/MR-Studio/releases/tag/v5.0.0)** 下载 [`MR-Portable-Win64-v5.0.0.tar.xz`](https://github.com/Kongxr08/MR-Studio/releases/download/v5.0.0/MR-Portable-Win64-v5.0.0.tar.xz)（约 45 MB，Windows 11 右键直接解压，Windows 10 可运行自带命令 `tar -xf MR-Portable-Win64-v5.0.0.tar.xz` 或使用 7-Zip/WinRAR 解压），解压后直接双击 **`MR-Studio\MR.exe`** 即可运行（已内置精简 Python 3.13、PyQt5/Qt5、16 线程并行原生 C 加速库 `mr_retouch_dsp_v8.dll` 与 FFmpeg，无需安装任何环境）。
+
+---
+
+## 🚀 v5.0.0 日常肌肉记忆工作流与社媒切图升级亮点
+
+* **📋 系统剪贴板全模块互通 (`Ctrl+C / Ctrl+Shift+C / Ctrl+X / Ctrl+V`)**：绘画支持选区/图层复制、合并复制、剪切与原位精准粘贴（支持从浏览器/截图工具/资源管理器直接粘贴图片建层）；修图与剪辑同步支持一键复制成图/当前帧或粘贴剪贴板图片直接进暗房/时间轴。
+* **📂 全模块文件直拖导入 (`Drag & Drop`)**：将 `.mrp/.psd`、多张图片/相机 RAW、视频、音频、`.srt` 字幕、`.cube` 3D LUT 或 `.mrv` 工程直接拖入窗口，自动智能建层或路由至对应轨道。
+* **🔄 绘画 `Ctrl+T` 360° 自由旋转手柄 + 原生 C 4 通道画布液化笔 (`Q`) + 图层拖拽换序**：变形框顶部新增青色 360° 自由旋转控制杆与实时角度角标；左侧新增 `液化笔 (Q)`（原生 C 四通道预乘双线性插值，直接在透明线稿/上色层丝滑推脸型与轮廓，零黑边）；图层列表支持鼠标上下拖动卡片直接调整层级。
+* **🎬 剪辑监视器鼠标直接拖拽 & 缩放画中画与字幕**：预览模式下直接在监视器画面点击拖拽任意 `V2` 画中画贴纸或 `T1`/片段字幕位置，拖动贴纸右下角控制点或滚轮即可实时缩放，预览与导出 MP4 100% 同步。
+* **📱 社媒/条漫画布预设 + 九宫格 / 四宫格 / 条漫长图智能切图导出**：`新建画布` 新增小红书 `3:4 (1620×2160)`、条漫 `Webtoon (1080×3840)`、方形 `1:1 (2000×2000)` 及自定义宽高；顶栏 `导出成图 | ▾` 新增智能切图工坊（实时虚线网格与编号预览，一键批量输出九宫格/四宫格/条漫分页切片）。
+
+![MR Studio v5.0 Ctrl+T 360° Free Rotation, In-Canvas C Liquify & Slicer Menu](docs/screenshots/mr_v5_draw_tx_rot_zh.png)
 
 ---
 
