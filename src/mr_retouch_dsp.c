@@ -2721,3 +2721,627 @@ MR_EXPORT int mr_demosaic_bayer16(
     }
     return 1;
 }
+
+
+/* ============================================================================================
+ * v6 Pro Creative Kernels:
+ * 1) mr_adjust_layer_hsl        - 16-Thread Premultiplied ARGB32 Live Layer HSL / Colorize (Ctrl+U)
+ * 2) mr_apply_bloom_and_halation- 16-Thread Cinema/Anime Pro-Mist Bloom & Kodak Vision3 Film Halation
+ * 3) mr_magic_wand_mask         - Fast Scanline Flood-Fill Binary Selection Mask + Anti-Gap Expand
+ * 4) mr_morphology_mask8        - Exact Separable Euclidean Dilate/Erode for Selection Expand/Shrink
+ * 5) mr_trace_mask_contours     - Zero-Seam Directed Half-Edge Polygon Contour Tracer for QPainterPath
+ * ============================================================================================ */
+
+typedef struct {
+    const uint8_t* src;
+    uint8_t* dst;
+    int width, stride;
+    float hue_deg, sat_delta, lum_delta;
+    int colorize;
+} mr_layer_hsl_ctx_t;
+
+static void mr_adjust_layer_hsl_rows(int y0, int y1, void* p_ctx) {
+    const mr_layer_hsl_ctx_t* c = (const mr_layer_hsl_ctx_t*)p_ctx;
+    int width = c->width, stride = c->stride, colorize = c->colorize;
+    float hue_deg = c->hue_deg, sat_delta = c->sat_delta, lum_delta = c->lum_delta;
+
+    for (int y = y0; y < y1; y++) {
+        const uint8_t* srow = c->src + (size_t)y * stride;
+        uint8_t* drow = c->dst + (size_t)y * stride;
+        for (int x = 0; x < width; x++) {
+            int o = x * 4;
+            uint8_t a = srow[o + 3];
+            if (a == 0) {
+                drow[o] = 0; drow[o + 1] = 0; drow[o + 2] = 0; drow[o + 3] = 0;
+                continue;
+            }
+            float inv_a = 1.0f / (float)a;
+            float b01 = clamp01((float)srow[o]     * inv_a);
+            float g01 = clamp01((float)srow[o + 1] * inv_a);
+            float r01 = clamp01((float)srow[o + 2] * inv_a);
+
+            float h, s, l;
+            rgb_to_hsl(r01, g01, b01, &h, &s, &l);
+
+            if (colorize) {
+                h = fmodf(hue_deg, 360.0f);
+                if (h < 0.0f) h += 360.0f;
+                s = clamp01(0.50f + sat_delta * 0.50f);
+            } else {
+                h = fmodf(h + hue_deg, 360.0f);
+                if (h < 0.0f) h += 360.0f;
+                if (sat_delta >= 0.0f) {
+                    if (s > 0.004f) s = clamp01(s + (1.0f - s) * sat_delta);
+                } else {
+                    s = clamp01(s * (1.0f + sat_delta));
+                }
+            }
+
+            if (lum_delta >= 0.0f) {
+                l = clamp01(l + (1.0f - l) * lum_delta);
+            } else {
+                l = clamp01(l * (1.0f + lum_delta));
+            }
+
+            float nr, ng, nb;
+            hsl_to_rgb(h, s, l, &nr, &ng, &nb);
+            float af = (float)a;
+            uint8_t ub = clamp_u8(nb * af);
+            uint8_t ug = clamp_u8(ng * af);
+            uint8_t ur = clamp_u8(nr * af);
+            drow[o]     = (ub > a) ? a : ub;
+            drow[o + 1] = (ug > a) ? a : ug;
+            drow[o + 2] = (ur > a) ? a : ur;
+            drow[o + 3] = a;
+        }
+    }
+}
+
+MR_EXPORT int mr_adjust_layer_hsl(
+    const uint8_t* src_bits,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    float hue_deg,
+    float sat_delta,
+    float lum_delta,
+    int colorize
+) {
+    if (!src_bits || !dst_bits || width <= 0 || height <= 0) return 0;
+    mr_layer_hsl_ctx_t ctx = {
+        src_bits, dst_bits, width, stride,
+        hue_deg, sat_delta, lum_delta, colorize
+    };
+    mr_parallel_for_rows(height, 32, mr_adjust_layer_hsl_rows, &ctx);
+    return 1;
+}
+
+static void box_blur_4ch_separable(float* buf, float* tmp, int gw, int gh, int rad) {
+    if (rad < 1 || gw < 2 || gh < 2) return;
+    float inv_w = 1.0f / (float)(2 * rad + 1);
+    for (int y = 0; y < gh; y++) {
+        const float* srow = buf + (size_t)y * gw * 4;
+        float* trow = tmp + (size_t)y * gw * 4;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (int k = -rad; k <= rad; k++) {
+            int ix = k < 0 ? 0 : (k >= gw ? gw - 1 : k);
+            acc0 += srow[ix * 4 + 0];
+            acc1 += srow[ix * 4 + 1];
+            acc2 += srow[ix * 4 + 2];
+            acc3 += srow[ix * 4 + 3];
+        }
+        for (int x = 0; x < gw; x++) {
+            trow[x * 4 + 0] = acc0 * inv_w;
+            trow[x * 4 + 1] = acc1 * inv_w;
+            trow[x * 4 + 2] = acc2 * inv_w;
+            trow[x * 4 + 3] = acc3 * inv_w;
+            int x_rem = (x - rad) < 0 ? 0 : (x - rad);
+            int x_add = (x + rad + 1) >= gw ? (gw - 1) : (x + rad + 1);
+            acc0 += srow[x_add * 4 + 0] - srow[x_rem * 4 + 0];
+            acc1 += srow[x_add * 4 + 1] - srow[x_rem * 4 + 1];
+            acc2 += srow[x_add * 4 + 2] - srow[x_rem * 4 + 2];
+            acc3 += srow[x_add * 4 + 3] - srow[x_rem * 4 + 3];
+        }
+    }
+    for (int x = 0; x < gw; x++) {
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (int k = -rad; k <= rad; k++) {
+            int iy = k < 0 ? 0 : (k >= gh ? gh - 1 : k);
+            const float* tp = tmp + ((size_t)iy * gw + x) * 4;
+            acc0 += tp[0]; acc1 += tp[1]; acc2 += tp[2]; acc3 += tp[3];
+        }
+        for (int y = 0; y < gh; y++) {
+            float* dp = buf + ((size_t)y * gw + x) * 4;
+            dp[0] = acc0 * inv_w;
+            dp[1] = acc1 * inv_w;
+            dp[2] = acc2 * inv_w;
+            dp[3] = acc3 * inv_w;
+            int y_rem = (y - rad) < 0 ? 0 : (y - rad);
+            int y_add = (y + rad + 1) >= gh ? (gh - 1) : (y + rad + 1);
+            const float* p_rem = tmp + ((size_t)y_rem * gw + x) * 4;
+            const float* p_add = tmp + ((size_t)y_add * gw + x) * 4;
+            acc0 += p_add[0] - p_rem[0];
+            acc1 += p_add[1] - p_rem[1];
+            acc2 += p_add[2] - p_rem[2];
+            acc3 += p_add[3] - p_rem[3];
+        }
+    }
+}
+
+typedef struct {
+    const uint8_t* src;
+    uint8_t* dst;
+    int width, height, stride;
+    const float* bloom_grid;
+    const float* hal_grid;
+    int gw, gh;
+    float bloom_01, halation_01;
+} mr_bloom_hal_ctx_t;
+
+static inline void sample_grid4_bilinear(
+    const float* grid, int gw, int gh, float gx, float gy,
+    float* c0, float* c1, float* c2, float* c3
+) {
+    if (gx < 0.0f) gx = 0.0f; else if (gx > (float)gw - 1.001f) gx = (float)gw - 1.001f;
+    if (gy < 0.0f) gy = 0.0f; else if (gy > (float)gh - 1.001f) gy = (float)gh - 1.001f;
+    int x0 = (int)gx, y0 = (int)gy;
+    int x1 = (x0 + 1 < gw) ? (x0 + 1) : x0;
+    int y1 = (y0 + 1 < gh) ? (y0 + 1) : y0;
+    float tx = gx - (float)x0, ty = gy - (float)y0;
+    float w00 = (1.0f - tx) * (1.0f - ty);
+    float w10 = tx * (1.0f - ty);
+    float w01 = (1.0f - tx) * ty;
+    float w11 = tx * ty;
+    const float* p00 = grid + ((size_t)y0 * gw + x0) * 4;
+    const float* p10 = grid + ((size_t)y0 * gw + x1) * 4;
+    const float* p01 = grid + ((size_t)y1 * gw + x0) * 4;
+    const float* p11 = grid + ((size_t)y1 * gw + x1) * 4;
+    *c0 = p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11;
+    *c1 = p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11;
+    *c2 = p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11;
+    *c3 = p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11;
+}
+
+static void mr_bloom_hal_rows(int y0, int y1, void* p_ctx) {
+    const mr_bloom_hal_ctx_t* c = (const mr_bloom_hal_ctx_t*)p_ctx;
+    int width = c->width, height = c->height, stride = c->stride;
+    int gw = c->gw, gh = c->gh;
+    float bloom_s = c->bloom_01;
+    float hal_s = c->halation_01;
+    float sx = (float)(gw - 1) / (float)(width > 1 ? width - 1 : 1);
+    float sy = (float)(gh - 1) / (float)(height > 1 ? height - 1 : 1);
+
+    for (int y = y0; y < y1; y++) {
+        const uint8_t* srow = c->src + (size_t)y * stride;
+        uint8_t* drow = c->dst + (size_t)y * stride;
+        float gy = (float)y * sy;
+        for (int x = 0; x < width; x++) {
+            int o = x * 4;
+            float b = (float)srow[o];
+            float g = (float)srow[o + 1];
+            float r = (float)srow[o + 2];
+            uint8_t a = srow[o + 3];
+            float gx = (float)x * sx;
+
+            if (hal_s > 0.005f) {
+                float hb, hg, hr, hl_e;
+                sample_grid4_bilinear(c->hal_grid, gw, gh, gx, gy, &hb, &hg, &hr, &hl_e);
+                float lum01 = clamp01((0.2126f * r + 0.7152f * g + 0.0722f * b) * (1.0f / 255.0f));
+                // Emulsion scatter shows richest crimson-amber glow on dark/mid pixels bordering bright highlights!
+                float recv = (1.0f - 0.62f * lum01);
+                float h_amt = hl_e * hal_s * recv;
+                r = 255.0f - (255.0f - r) * (1.0f - clamp01(h_amt * 1.15f * (1.0f / 255.0f)));
+                g = 255.0f - (255.0f - g) * (1.0f - clamp01(h_amt * 0.30f * (1.0f / 255.0f)));
+                b = 255.0f - (255.0f - b) * (1.0f - clamp01(h_amt * 0.05f * (1.0f / 255.0f)));
+            }
+
+            if (bloom_s > 0.005f) {
+                float bb, bg, br, _bl;
+                sample_grid4_bilinear(c->bloom_grid, gw, gh, gx, gy, &bb, &bg, &br, &_bl);
+                float k = bloom_s * 0.85f * (1.0f / 255.0f);
+                b = 255.0f - (255.0f - b) * (1.0f - clamp01(bb * k));
+                g = 255.0f - (255.0f - g) * (1.0f - clamp01(bg * k));
+                r = 255.0f - (255.0f - r) * (1.0f - clamp01(br * k));
+            }
+
+            drow[o]     = clamp_u8(b);
+            drow[o + 1] = clamp_u8(g);
+            drow[o + 2] = clamp_u8(r);
+            drow[o + 3] = a;
+        }
+    }
+}
+
+MR_EXPORT int mr_apply_bloom_and_halation(
+    const uint8_t* src_bits,
+    uint8_t* dst_bits,
+    int width,
+    int height,
+    int stride,
+    float bloom_01,
+    float halation_01
+) {
+    if (!src_bits || !dst_bits || width <= 0 || height <= 0) return 0;
+    if (bloom_01 <= 0.005f && halation_01 <= 0.005f) {
+        if (src_bits != dst_bits) {
+            for (int y = 0; y < height; y++) {
+                memcpy(dst_bits + (size_t)y * stride, src_bits + (size_t)y * stride, (size_t)width * 4);
+            }
+        }
+        return 1;
+    }
+
+    const uint8_t* read_base = src_bits;
+    uint8_t* owned_src = NULL;
+    if (src_bits == dst_bits) {
+        owned_src = (uint8_t*)malloc((size_t)height * (size_t)stride);
+        if (!owned_src) return 0;
+        memcpy(owned_src, src_bits, (size_t)height * (size_t)stride);
+        read_base = owned_src;
+    }
+
+    int gw = width / 4; if (gw < 12) gw = (width < 12 ? width : 12);
+    int gh = height / 4; if (gh < 12) gh = (height < 12 ? height : 12);
+    size_t g_elems = (size_t)gw * (size_t)gh * 4;
+    float* bloom_grid = (float*)malloc(g_elems * sizeof(float));
+    float* hal_grid   = (float*)malloc(g_elems * sizeof(float));
+    float* tmp_grid   = (float*)malloc(g_elems * sizeof(float));
+    if (!bloom_grid || !hal_grid || !tmp_grid) {
+        free(bloom_grid); free(hal_grid); free(tmp_grid); free(owned_src);
+        return 0;
+    }
+
+    for (int gy = 0; gy < gh; gy++) {
+        int sy = (gy * height) / gh;
+        const uint8_t* srow = read_base + (size_t)sy * stride;
+        for (int gx = 0; gx < gw; gx++) {
+            int sx = (gx * width) / gw;
+            int o = sx * 4;
+            float b = (float)srow[o];
+            float g = (float)srow[o + 1];
+            float r = (float)srow[o + 2];
+            float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            float maxc = r > g ? (r > b ? r : b) : (g > b ? g : b);
+            float peak = lum * 0.65f + maxc * 0.35f;
+
+            // Dreamy Pro-Mist / Anime Bloom soft highlight knee (>132)
+            float tb = clamp01((peak - 132.0f) * (1.0f / 123.0f));
+            float wb = tb * tb;
+            size_t go = ((size_t)gy * gw + gx) * 4;
+            bloom_grid[go + 0] = b * wb;
+            bloom_grid[go + 1] = g * wb;
+            bloom_grid[go + 2] = r * wb;
+            bloom_grid[go + 3] = peak * wb;
+
+            // Film Halation crisp specular highlight knee (>168)
+            float th = clamp01((peak - 168.0f) * (1.0f / 87.0f));
+            float wh = th * th;
+            hal_grid[go + 0] = b * wh;
+            hal_grid[go + 1] = g * wh;
+            hal_grid[go + 2] = r * wh;
+            hal_grid[go + 3] = 255.0f * wh;
+        }
+    }
+
+    int min_g = gw < gh ? gw : gh;
+    if (bloom_01 > 0.005f) {
+        int r_wide = min_g / 14; if (r_wide < 3) r_wide = 3; if (r_wide > 36) r_wide = 36;
+        box_blur_4ch_separable(bloom_grid, tmp_grid, gw, gh, r_wide);
+        box_blur_4ch_separable(bloom_grid, tmp_grid, gw, gh, r_wide);
+    }
+    if (halation_01 > 0.005f) {
+        int r_hal = min_g / 34; if (r_hal < 2) r_hal = 2; if (r_hal > 16) r_hal = 16;
+        box_blur_4ch_separable(hal_grid, tmp_grid, gw, gh, r_hal);
+        box_blur_4ch_separable(hal_grid, tmp_grid, gw, gh, r_hal);
+    }
+
+    mr_bloom_hal_ctx_t ctx = {
+        read_base, dst_bits, width, height, stride,
+        bloom_grid, hal_grid, gw, gh, bloom_01, halation_01
+    };
+    mr_parallel_for_rows(height, 32, mr_bloom_hal_rows, &ctx);
+
+    free(bloom_grid);
+    free(hal_grid);
+    free(tmp_grid);
+    free(owned_src);
+    return 1;
+}
+
+MR_EXPORT int mr_morphology_mask8(
+    const uint8_t* src_mask,
+    uint8_t* dst_mask,
+    int width,
+    int height,
+    int stride,
+    int delta_px
+) {
+    if (!src_mask || !dst_mask || width <= 0 || height <= 0) return 0;
+    int rad = delta_px >= 0 ? delta_px : -delta_px;
+    if (rad == 0) {
+        if (src_mask != dst_mask) {
+            for (int y = 0; y < height; y++) {
+                memcpy(dst_mask + (size_t)y * stride, src_mask + (size_t)y * stride, (size_t)width);
+            }
+        }
+        return 1;
+    }
+    if (rad > 64) rad = 64;
+    int dilate = (delta_px > 0);
+    int32_t* dt_x = (int32_t*)malloc((size_t)width * (size_t)height * sizeof(int32_t));
+    if (!dt_x) return 0;
+    const int32_t INF = 1 << 20;
+
+    // Pass 1: exact 1D horizontal squared distance to target class (fg for dilate, bg/border for erode)
+    for (int y = 0; y < height; y++) {
+        const uint8_t* srow = src_mask + (size_t)y * stride;
+        int32_t* drow = dt_x + (size_t)y * width;
+        int last = dilate ? -10000 : -1; // For erode, outside image boundary (-1 and width) counts as background!
+        for (int x = 0; x < width; x++) {
+            int hit = dilate ? (srow[x] >= 128) : (srow[x] < 128);
+            if (hit) last = x;
+            int dx = x - last;
+            drow[x] = (dx > 1000) ? INF : (dx * dx);
+        }
+        last = dilate ? (width + 10000) : width;
+        for (int x = width - 1; x >= 0; x--) {
+            int hit = dilate ? (srow[x] >= 128) : (srow[x] < 128);
+            if (hit) last = x;
+            int dx = last - x;
+            int32_t d2 = (dx > 1000) ? INF : (dx * dx);
+            if (d2 < drow[x]) drow[x] = d2;
+        }
+    }
+
+    int32_t r2 = rad * rad;
+    for (int y = 0; y < height; y++) {
+        uint8_t* out_r = dst_mask + (size_t)y * stride;
+        int ky0 = y - rad;
+        int ky1 = y + rad;
+        for (int x = 0; x < width; x++) {
+            int within = 0;
+            for (int ky = ky0; ky <= ky1; ky++) {
+                int dy = ky - y;
+                int32_t d2_cand;
+                if (ky < 0 || ky >= height) {
+                    if (dilate) continue;
+                    d2_cand = dy * dy; // Outside canvas is background for erode!
+                } else {
+                    d2_cand = dt_x[(size_t)ky * width + x] + dy * dy;
+                }
+                if (d2_cand <= r2) {
+                    within = 1;
+                    break;
+                }
+            }
+            if (dilate) {
+                out_r[x] = within ? 255 : 0;
+            } else {
+                out_r[x] = within ? 0 : 255;
+            }
+        }
+    }
+
+    free(dt_x);
+    return 1;
+}
+
+MR_EXPORT int mr_magic_wand_mask(
+    const uint8_t* src_bits,
+    uint8_t* out_mask8,
+    int width,
+    int height,
+    int src_stride,
+    int mask_stride,
+    int seed_x,
+    int seed_y,
+    int tolerance,
+    int expand_px
+) {
+    if (!src_bits || !out_mask8 || width <= 0 || height <= 0) return 0;
+    if (seed_x < 0 || seed_x >= width || seed_y < 0 || seed_y >= height) return 0;
+
+    for (int y = 0; y < height; y++) {
+        memset(out_mask8 + (size_t)y * mask_stride, 0, (size_t)width);
+    }
+
+    const uint8_t* p0 = src_bits + (size_t)seed_y * src_stride + seed_x * 4;
+    int b0 = p0[0], g0 = p0[1], r0 = p0[2], a0 = p0[3];
+    int tol = tolerance < 0 ? 0 : (tolerance > 255 ? 255 : tolerance);
+    int tol_sq = tol * tol * 3 + (tol > 0 ? 4 : 0);
+    int tol_a = tol + 6;
+
+    int32_t* stack_x = (int32_t*)malloc((size_t)width * (size_t)height * sizeof(int32_t));
+    int32_t* stack_y = (int32_t*)malloc((size_t)width * (size_t)height * sizeof(int32_t));
+    if (!stack_x || !stack_y) {
+        free(stack_x); free(stack_y);
+        return 0;
+    }
+
+    int sp = 0;
+    stack_x[sp] = seed_x;
+    stack_y[sp] = seed_y;
+    sp++;
+    int count = 0;
+
+    #define WAND_MATCH(px_ptr) ( \
+        (a0 < 8 && (px_ptr)[3] < 8) || ( \
+            abs((int)(px_ptr)[3] - a0) <= tol_a && ( \
+                ((int)(px_ptr)[0] - b0) * ((int)(px_ptr)[0] - b0) + \
+                ((int)(px_ptr)[1] - g0) * ((int)(px_ptr)[1] - g0) + \
+                ((int)(px_ptr)[2] - r0) * ((int)(px_ptr)[2] - r0) <= tol_sq \
+            ) \
+        ) \
+    )
+
+    while (sp > 0) {
+        sp--;
+        int x = stack_x[sp];
+        int y = stack_y[sp];
+        uint8_t* mrow = out_mask8 + (size_t)y * mask_stride;
+        if (mrow[x]) continue;
+
+        const uint8_t* srow = src_bits + (size_t)y * src_stride;
+        int lx = x;
+        while (lx > 0 && !mrow[lx - 1]) {
+            const uint8_t* q = srow + (lx - 1) * 4;
+            if (WAND_MATCH(q)) lx--; else break;
+        }
+        int rx = x;
+        while (rx + 1 < width && !mrow[rx + 1]) {
+            const uint8_t* q = srow + (rx + 1) * 4;
+            if (WAND_MATCH(q)) rx++; else break;
+        }
+
+        memset(mrow + lx, 255, (size_t)(rx - lx + 1));
+        count += (rx - lx + 1);
+
+        for (int dir = -1; dir <= 1; dir += 2) {
+            int ny = y + dir;
+            if (ny < 0 || ny >= height) continue;
+            uint8_t* nmrow = out_mask8 + (size_t)ny * mask_stride;
+            const uint8_t* nsrow = src_bits + (size_t)ny * src_stride;
+            int in_span = 0;
+            for (int nx = lx; nx <= rx; nx++) {
+                int ok = 0;
+                if (!nmrow[nx]) {
+                    const uint8_t* q = nsrow + nx * 4;
+                    ok = WAND_MATCH(q);
+                }
+                if (ok && !in_span) {
+                    stack_x[sp] = nx;
+                    stack_y[sp] = ny;
+                    sp++;
+                    in_span = 1;
+                } else if (!ok) {
+                    in_span = 0;
+                }
+            }
+        }
+    }
+    #undef WAND_MATCH
+
+    free(stack_x);
+    free(stack_y);
+
+    if (count > 0 && expand_px != 0) {
+        uint8_t* tmp = (uint8_t*)malloc((size_t)height * (size_t)mask_stride);
+        if (tmp) {
+            memcpy(tmp, out_mask8, (size_t)height * (size_t)mask_stride);
+            mr_morphology_mask8(tmp, out_mask8, width, height, mask_stride, expand_px);
+            free(tmp);
+        }
+    }
+    return count;
+}
+
+MR_EXPORT int mr_trace_mask_contours(
+    const uint8_t* mask8,
+    int width,
+    int height,
+    int mask_stride,
+    int32_t* out_buf,
+    int max_ints
+) {
+    if (!mask8 || !out_buf || width <= 0 || height <= 0 || max_ints < 16) return 0;
+    int vw = width + 1;
+    int vh = height + 1;
+    size_t n_verts_grid = (size_t)vw * (size_t)vh;
+    uint8_t* edges = (uint8_t*)calloc(n_verts_grid, 1);
+    if (!edges) {
+        out_buf[0] = 0;
+        return 0;
+    }
+
+    // Populate directed boundary unit edges around foreground (>=128) pixels:
+    // bit 0: East (+1,0), bit 1: South (0,+1), bit 2: West (-1,0), bit 3: North (0,-1)
+    for (int y = 0; y < height; y++) {
+        const uint8_t* r_cur = mask8 + (size_t)y * mask_stride;
+        const uint8_t* r_up  = (y > 0) ? (mask8 + (size_t)(y - 1) * mask_stride) : NULL;
+        const uint8_t* r_dn  = (y + 1 < height) ? (mask8 + (size_t)(y + 1) * mask_stride) : NULL;
+        for (int x = 0; x < width; x++) {
+            if (r_cur[x] < 128) continue;
+            if (!r_up || r_up[x] < 128)               edges[(size_t)y * vw + x]           |= (1u << 0);
+            if (x + 1 >= width || r_cur[x + 1] < 128) edges[(size_t)y * vw + (x + 1)]     |= (1u << 1);
+            if (!r_dn || r_dn[x] < 128)               edges[(size_t)(y + 1) * vw + x + 1] |= (1u << 2);
+            if (x == 0 || r_cur[x - 1] < 128)         edges[(size_t)(y + 1) * vw + x]     |= (1u << 3);
+        }
+    }
+
+    static const int DX[4] = { 1, 0, -1,  0 };
+    static const int DY[4] = { 0, 1,  0, -1 };
+
+    int write_pos = 0;
+    int loop_count = 0;
+
+    for (int sy = 0; sy < vh; sy++) {
+        for (int sx = 0; sx < vw; sx++) {
+            size_t sv = (size_t)sy * vw + sx;
+            while (edges[sv] != 0) {
+                if (write_pos + 10 >= max_ints) goto done_trace;
+
+                int init_dir = 0;
+                for (int d = 0; d < 4; d++) {
+                    if (edges[sv] & (1u << d)) { init_dir = d; break; }
+                }
+
+                int header_pos = write_pos++;
+                int n_pts = 0;
+                int cx = sx, cy = sy;
+                int dir = init_dir;
+
+                // Record starting corner
+                out_buf[write_pos++] = cx;
+                out_buf[write_pos++] = cy;
+                n_pts++;
+
+                while (1) {
+                    size_t cv = (size_t)cy * vw + cx;
+                    edges[cv] &= (uint8_t)~(1u << dir);
+                    cx += DX[dir];
+                    cy += DY[dir];
+                    if (cx == sx && cy == sy) break;
+
+                    size_t nv = (size_t)cy * vw + cx;
+                    uint8_t avail = edges[nv];
+                    if (!avail) break;
+
+                    // Right-hand wall-follower turn priority resolves diagonal saddle vertices cleanly:
+                    // right turn ((dir+1)&3) -> straight (dir) -> left turn ((dir+3)&3) -> back ((dir+2)&3)
+                    int next_dir = dir;
+                    int cand0 = (dir + 1) & 3;
+                    int cand1 = dir;
+                    int cand2 = (dir + 3) & 3;
+                    int cand3 = (dir + 2) & 3;
+                    if (avail & (1u << cand0)) next_dir = cand0;
+                    else if (avail & (1u << cand1)) next_dir = cand1;
+                    else if (avail & (1u << cand2)) next_dir = cand2;
+                    else next_dir = cand3;
+
+                    if (next_dir != dir) {
+                        if (write_pos + 4 >= max_ints) break;
+                        out_buf[write_pos++] = cx;
+                        out_buf[write_pos++] = cy;
+                        n_pts++;
+                        dir = next_dir;
+                    }
+                }
+
+                if (n_pts >= 3) {
+                    out_buf[header_pos] = n_pts;
+                    loop_count++;
+                } else {
+                    write_pos = header_pos;
+                }
+            }
+        }
+    }
+
+done_trace:
+    if (write_pos < max_ints) {
+        out_buf[write_pos] = 0;
+    }
+    free(edges);
+    return loop_count;
+}

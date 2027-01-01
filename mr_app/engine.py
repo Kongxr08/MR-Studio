@@ -39,6 +39,7 @@ class MRLayer:
         self.is_paper = bool(is_paper)
         self.alpha_locked = False
         self.clip_alpha = False
+        self.bubble_meta = None
 
         self.image = QtGui.QImage(width, height, QtGui.QImage.Format_ARGB32_Premultiplied)
         if fill_color is not None:
@@ -57,6 +58,7 @@ class MRLayer:
         c.is_paper = self.is_paper
         c.alpha_locked = self.alpha_locked
         c.clip_alpha = self.clip_alpha
+        c.bubble_meta = dict(self.bubble_meta) if isinstance(self.bubble_meta, dict) else None
         c.image = self.image.copy()
         return c
 
@@ -73,6 +75,7 @@ class MRLayer:
         c.is_paper = self.is_paper
         c.alpha_locked = self.alpha_locked
         c.clip_alpha = self.clip_alpha
+        c.bubble_meta = dict(self.bubble_meta) if isinstance(self.bubble_meta, dict) else None
         c.image = QtGui.QImage(self.image)
         return c
 
@@ -525,6 +528,7 @@ class MRDocument(QtCore.QObject):
                     "is_paper": lyr.is_paper,
                     "alpha_locked": lyr.alpha_locked,
                     "clip_alpha": lyr.clip_alpha,
+                    "bubble_meta": lyr.bubble_meta if isinstance(getattr(lyr, "bubble_meta", None), dict) else None,
                 })
             # Also store composite preview thumbnail
             ba_prev = QtCore.QByteArray()
@@ -564,6 +568,8 @@ class MRDocument(QtCore.QObject):
                     )
                     lyr.alpha_locked = item.get("alpha_locked", False)
                     lyr.clip_alpha = item.get("clip_alpha", False)
+                    if isinstance(item.get("bubble_meta"), dict):
+                        lyr.bubble_meta = dict(item["bubble_meta"])
                     lyr.image = qimg
                     doc.layers.append(lyr)
                 doc.active_index = max(0, min(len(doc.layers) - 1, manifest.get("active_index", len(doc.layers) - 1)))

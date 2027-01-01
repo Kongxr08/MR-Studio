@@ -940,6 +940,8 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
             ("dehaze",      -100, 100, 0),
             ("sharpen",     0,    100, 0),
             ("denoise",     0,    100, 0),
+            ("bloom",       0,    100, 0),
+            ("halation",    0,    100, 0),
             ("vignette",    -100, 100, 0),
             ("grain",       0,    100, 0),
         ]
@@ -2410,6 +2412,8 @@ class MRRetouchStudioWorkspace(QtWidgets.QWidget):
             "dehaze": "ret_dehaze",
             "sharpen": "ret_sharpen",
             "denoise": "ret_denoise",
+            "bloom": "ret_bloom",
+            "halation": "ret_halation",
             "vignette": "ret_vignette",
             "grain": "ret_grain",
         }

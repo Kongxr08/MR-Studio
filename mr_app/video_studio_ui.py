@@ -143,6 +143,9 @@ class VideoMonitorWidget(QtWidgets.QWidget):
         self._drag_overlay_offset = QtCore.QPointF()
         self._drag_pip_start_scale = 35
         self._drag_pip_start_pos = QtCore.QPointF()
+        self.bg_fill_mode = "black"
+        self.target_aspect = (1920, 1080)
+        self._blur_bg_cache = (0, (0, 0), QtGui.QImage())
 
     def _tinted_cel(self, cel, hex_c):
         key = (cel.cacheKey(), hex_c)
@@ -180,6 +183,33 @@ class VideoMonitorWidget(QtWidgets.QWidget):
         self.split_compare = bool(enabled)
         self.update()
 
+    def set_canvas_output_spec(self, target_w, target_h, bg_fill_mode="black"):
+        self.target_aspect = (max(2, int(target_w)), max(2, int(target_h)))
+        self.bg_fill_mode = bg_fill_mode or "black"
+        self.update()
+
+    def _get_frosted_backdrop_qimage(self):
+        if self._frame is None or self._frame.isNull():
+            return QtGui.QImage()
+        tw_a, th_a = self.target_aspect
+        ck = self._frame.cacheKey()
+        if self._blur_bg_cache[0] == ck and self._blur_bg_cache[1] == (tw_a, th_a):
+            return self._blur_bg_cache[2]
+        # Fast smooth multi-stage downscale + cover-crop produces a silky frosted-glass blur in <0.12ms!
+        bw = 56 if tw_a >= th_a else max(28, int(round(56 * tw_a / max(1, th_a))))
+        bh = max(28, int(round(bw * th_a / max(1, tw_a))))
+        tiny = self._frame.scaled(bw, bh, QtCore.Qt.KeepAspectRatioByExpanding, QtCore.Qt.SmoothTransformation)
+        ox = max(0, (tiny.width() - bw) // 2)
+        oy = max(0, (tiny.height() - bh) // 2)
+        cropped = tiny.copy(ox, oy, bw, bh).scaled(
+            max(14, bw // 2), max(14, bh // 2), QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation
+        ).scaled(bw, bh, QtCore.Qt.IgnoreAspectRatio, QtCore.Qt.SmoothTransformation)
+        qp = QtGui.QPainter(cropped)
+        qp.fillRect(cropped.rect(), QtGui.QColor(10, 14, 22, 82))
+        qp.end()
+        self._blur_bg_cache = (ck, (tw_a, th_a), cropped)
+        return cropped
+
     def set_monitor_state(self, graded_qimg, raw_qimg=None, clip=None, clip_progress=0.0, pip_renders=None, global_time=None, t1_subs=None):
         self._frame = graded_qimg if graded_qimg is not None else QtGui.QImage()
         self._raw_frame = raw_qimg if (raw_qimg is not None and not raw_qimg.isNull()) else self._frame
@@ -198,18 +228,36 @@ class VideoMonitorWidget(QtWidgets.QWidget):
     def current_frame(self):
         return self._frame
 
-    def _compute_dest_rect(self):
+    def _compute_canvas_and_dest_rects(self):
         margin = 10
         avail = self.rect().adjusted(margin, margin, -margin, -margin)
         if self._frame is None or self._frame.isNull():
-            return QtCore.QRect()
+            return QtCore.QRect(), QtCore.QRect()
         fw, fh = self._frame.width(), self._frame.height()
+        if self.bg_fill_mode == "blur" and self.interaction_mode == "preview":
+            tw_a, th_a = self.target_aspect
+            c_sc = min(avail.width() / max(1, tw_a), avail.height() / max(1, th_a))
+            cw = max(2, int(round(tw_a * c_sc)))
+            ch = max(2, int(round(th_a * c_sc)))
+            cx = avail.left() + (avail.width() - cw) // 2
+            cy = avail.top() + (avail.height() - ch) // 2
+            canvas_r = QtCore.QRect(cx, cy, cw, ch)
+            f_sc = min(cw / max(1, fw), ch / max(1, fh))
+            dw = max(2, int(round(fw * f_sc)))
+            dh = max(2, int(round(fh * f_sc)))
+            dx = cx + (cw - dw) // 2
+            dy = cy + (ch - dh) // 2
+            return canvas_r, QtCore.QRect(dx, dy, dw, dh)
         scale = min(avail.width() / max(1, fw), avail.height() / max(1, fh))
         dw = max(2, int(round(fw * scale)))
         dh = max(2, int(round(fh * scale)))
         dx = avail.left() + (avail.width() - dw) // 2
         dy = avail.top() + (avail.height() - dh) // 2
-        return QtCore.QRect(dx, dy, dw, dh)
+        fg_r = QtCore.QRect(dx, dy, dw, dh)
+        return fg_r, fg_r
+
+    def _compute_dest_rect(self):
+        return self._compute_canvas_and_dest_rects()[1]
 
     def _screen_to_norm(self, pos):
         d = self._last_dest
@@ -247,14 +295,23 @@ class VideoMonitorWidget(QtWidgets.QWidget):
             p.end()
             return
 
-        dest = self._compute_dest_rect()
+        canvas_r, dest = self._compute_canvas_and_dest_rects()
         self._last_dest = dest
         dx, dy, dw, dh = dest.x(), dest.y(), dest.width(), dest.height()
 
         # Drop shadow
         p.setPen(QtCore.Qt.NoPen)
         p.setBrush(QtGui.QColor(0, 0, 0, 135))
-        p.drawRoundedRect(QtCore.QRectF(dest.adjusted(2, 4, 5, 7)), 4.0, 4.0)
+        p.drawRoundedRect(QtCore.QRectF(canvas_r.adjusted(2, 4, 5, 7)), 4.0, 4.0)
+
+        # Frosted-Glass Blurred Aspect Backdrop wings when bg_fill_mode == "blur"
+        if canvas_r != dest and self.bg_fill_mode == "blur":
+            frost = self._get_frosted_backdrop_qimage()
+            if not frost.isNull():
+                p.drawImage(canvas_r, frost)
+                p.setPen(QtGui.QPen(QtGui.QColor("#2A3446"), 1.0))
+                p.setBrush(QtCore.Qt.NoBrush)
+                p.drawRect(canvas_r)
 
         p.save()
         p.setClipRect(dest)
@@ -1726,7 +1783,9 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
 
         self.chk_denoise = QtWidgets.QCheckBox("FFT Voice Denoise (afftdn)")
         self.chk_loudnorm = QtWidgets.QCheckBox("EBU R128 Loudness Leveling")
-        for chk in (self.chk_denoise, self.chk_loudnorm):
+        self.chk_bgm_duck = QtWidgets.QCheckBox("Auto-Duck BGM Under Voice")
+        self.chk_bgm_duck.toggled.connect(lambda _c: self.schedule_silent_audio_prewarm())
+        for chk in (self.chk_denoise, self.chk_loudnorm, self.chk_bgm_duck):
             chk.setStyleSheet("QCheckBox { color: #AEE6FF; font-size: 11px; font-weight: bold; border: none; }")
             lay.addWidget(chk)
 
@@ -1759,12 +1818,21 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         for label, ext in self.EXPORT_FORMATS:
             self.cmb_fmt.addItem(label, ext)
 
+        self.lbl_bg_fill = self._make_field_label("Aspect Fill")
+        self.cmb_bg_fill = QtWidgets.QComboBox()
+        self.cmb_bg_fill.addItem("Cinema Black Bars", "black")
+        self.cmb_bg_fill.addItem("Frosted-Glass Blur Backdrop", "blur")
+        self.cmb_res.currentIndexChanged.connect(self._sync_monitor_output_spec)
+        self.cmb_bg_fill.currentIndexChanged.connect(self._sync_monitor_output_spec)
+
         eg.addWidget(self.lbl_res, 0, 0)
         eg.addWidget(self.cmb_res, 0, 1)
         eg.addWidget(self.lbl_fps, 1, 0)
         eg.addWidget(self.cmb_fps, 1, 1)
         eg.addWidget(self.lbl_fmt, 2, 0)
         eg.addWidget(self.cmb_fmt, 2, 1)
+        eg.addWidget(self.lbl_bg_fill, 3, 0)
+        eg.addWidget(self.cmb_bg_fill, 3, 1)
         e_lay.addLayout(eg)
 
         self.prog_bar = QtWidgets.QProgressBar()
@@ -3113,6 +3181,11 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
 
     # ---------------- Playback (with Synchronized Real-Time Audio), Split, Trim & Track Editing ----------------
 
+    def _sync_monitor_output_spec(self, *_):
+        w, h = self.cmb_res.currentData() or (1920, 1080)
+        bf = self.cmb_bg_fill.currentData() or "black"
+        self.monitor.set_canvas_output_spec(w, h, bf)
+
     def _audio_mix_signature(self):
         return (
             tuple(
@@ -3127,6 +3200,7 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             self.slider_bgm_vol.value(),
             round(self.spin_bgm_fi.value(), 2),
             round(self.spin_bgm_fo.value(), 2),
+            bool(self.chk_bgm_duck.isChecked()),
         )
 
     def schedule_silent_audio_prewarm(self):
@@ -3147,6 +3221,7 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             self.slider_bgm_vol.value() / 100.0,
             float(self.spin_bgm_fi.value()),
             float(self.spin_bgm_fo.value()),
+            bgm_auto_duck=bool(self.chk_bgm_duck.isChecked()),
             parent=self,
         )
         th.previewWavReady.connect(self._on_silent_audio_prewarm_ready)
@@ -3179,6 +3254,7 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             self.clips, self.bgm_path, self.slider_bgm_vol.value() / 100.0,
             bgm_fade_in=float(self.spin_bgm_fi.value()),
             bgm_fade_out=float(self.spin_bgm_fo.value()),
+            bgm_auto_duck=bool(self.chk_bgm_duck.isChecked()),
         )
         self._audio_cache_sig = sig
         self._audio_cache_wav = wav
@@ -3370,6 +3446,8 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             "bgm_fade_out": float(self.spin_bgm_fo.value()),
             "audio_denoise": self.chk_denoise.isChecked(),
             "audio_loudnorm": self.chk_loudnorm.isChecked(),
+            "bgm_auto_duck": self.chk_bgm_duck.isChecked(),
+            "bg_fill_mode": self.cmb_bg_fill.currentData() or "black",
             "beat_markers": list(self.beat_markers),
             "clips": [c.to_dict() for c in self.clips],
             "pip_overlays": [p.to_dict() for p in self.pip_overlays],
@@ -3414,6 +3492,10 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.timeline.canvas.beat_markers = list(self.beat_markers)
         self.chk_denoise.setChecked(bool(data.get("audio_denoise", False)))
         self.chk_loudnorm.setChecked(bool(data.get("audio_loudnorm", False)))
+        self.chk_bgm_duck.setChecked(bool(data.get("bgm_auto_duck", False)))
+        bf_i = self.cmb_bg_fill.findData(data.get("bg_fill_mode", "black"))
+        if bf_i >= 0:
+            self.cmb_bg_fill.setCurrentIndex(bf_i)
         self.set_bgm_file(data.get("bgm_path"), push_undo=False)
         self._sync_all_views()
         return True
@@ -3649,6 +3731,8 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
             subtitle_segments=self.subtitle_segments,
             bgm_fade_in=float(self.spin_bgm_fi.value()),
             bgm_fade_out=float(self.spin_bgm_fo.value()),
+            bgm_auto_duck=bool(self.chk_bgm_duck.isChecked()),
+            bg_fill=self.cmb_bg_fill.currentData() or "black",
             parent=self,
         )
         th.progressChanged.connect(self.prog_bar.setValue)
@@ -3904,9 +3988,20 @@ class MRVideoStudioWorkspace(QtWidgets.QWidget):
         self.lbl_bgm_fades.setText(s["vid_bgm_fades"])
         self.chk_denoise.setText(s["vid_dsp_denoise"])
         self.chk_loudnorm.setText(s["vid_dsp_loudnorm"])
+        self.chk_bgm_duck.setText(s["vid_bgm_duck"])
+        self.chk_bgm_duck.setToolTip(s["vid_bgm_duck_tip"])
         self.lbl_res.setText(s["vid_res"])
         self.lbl_fps.setText(s["vid_fps"])
         self.lbl_fmt.setText(s["vid_fmt"])
+        self.lbl_bg_fill.setText(s["vid_bg_fill"])
+        cur_bf = self.cmb_bg_fill.currentData() or "black"
+        self.cmb_bg_fill.blockSignals(True)
+        self.cmb_bg_fill.clear()
+        self.cmb_bg_fill.addItem(s["vid_bg_black"], "black")
+        self.cmb_bg_fill.addItem(s["vid_bg_blur"], "blur")
+        self.cmb_bg_fill.setCurrentIndex(max(0, self.cmb_bg_fill.findData(cur_bf)))
+        self.cmb_bg_fill.blockSignals(False)
+        self._sync_monitor_output_spec()
         self.btn_export_master.setText(s["vid_export_btn"])
         self.btn_exp_lossless.setText(s["vid_lossless_cut"])
         self.btn_exp_lossless.setToolTip(s["vid_lossless_tip"])

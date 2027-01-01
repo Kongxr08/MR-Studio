@@ -1291,7 +1291,22 @@ class MRVideoEngine:
         img.save(out_png, "PNG")
         return out_png
 
-    def _build_clip_video_filters(self, clip, target_w, target_h, fps, skip_color=False, skip_geom=False):
+    @staticmethod
+    def _aspect_pad_filter(w_box, h_box, fps_i, bg_fill="black"):
+        if bg_fill == "blur":
+            return (
+                f"split[mbg][mfg];"
+                f"[mbg]scale={w_box}:{h_box}:force_original_aspect_ratio=increase,crop={w_box}:{h_box},"
+                f"gblur=sigma=26,format=rgb24,lutrgb=r='val*0.68':g='val*0.68':b='val*0.72'[mbg2];"
+                f"[mfg]scale={w_box}:{h_box}:force_original_aspect_ratio=decrease[mfg2];"
+                f"[mbg2][mfg2]overlay=(W-w)/2:(H-h)/2,setsar=1,fps={int(fps_i)}"
+            )
+        return (
+            f"scale={w_box}:{h_box}:force_original_aspect_ratio=decrease,"
+            f"pad={w_box}:{h_box}:(ow-iw)/2:(oh-ih)/2:color=#10131A,setsar=1,fps={int(fps_i)}"
+        )
+
+    def _build_clip_video_filters(self, clip, target_w, target_h, fps, skip_color=False, skip_geom=False, bg_fill="black"):
         vf = []
 
         # 1. Speed & Reverse (for video clips)
@@ -1318,10 +1333,7 @@ class MRVideoEngine:
         if clip.motion != "none":
             ow = int(round(target_w * 1.24 / 2)) * 2
             oh = int(round(target_h * 1.24 / 2)) * 2
-            vf.append(
-                f"scale={ow}:{oh}:force_original_aspect_ratio=decrease,"
-                f"pad={ow}:{oh}:(ow-iw)/2:(oh-ih)/2:color=#10131A,setsar=1,fps={int(fps)}"
-            )
+            vf.append(self._aspect_pad_filter(ow, oh, fps, bg_fill=bg_fill))
             if clip.motion == "zoom_in":
                 vf.append(
                     f"zoompan=z='min(1.22,1.0+0.22*on/{total_frames})':"
@@ -1341,10 +1353,7 @@ class MRVideoEngine:
                 dy = oh - target_h
                 vf.append(f"crop={target_w}:{target_h}:{dx}:'{dy}*n/{total_frames}'")
         else:
-            vf.append(
-                f"scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
-                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2:color=#10131A,setsar=1,fps={int(fps)}"
-            )
+            vf.append(self._aspect_pad_filter(target_w, target_h, fps, bg_fill=bg_fill))
 
         # 4. DaVinci / Lumetri Color Grading (skipped when pre-processed by Native C Retouch DSP!)
         if not skip_color:
@@ -1467,19 +1476,20 @@ class MRVideoEngine:
         files.append(seq_dir)
         return os.path.join(seq_dir, "pop_%04d.png"), files, box_w, box_h
 
-    def _pre_develop_video_frames_mp4(self, clip, target_w, target_h, fps, bitrate):
+    def _pre_develop_video_frames_mp4(self, clip, target_w, target_h, fps, bitrate, bg_fill="black"):
         """Pipes moving video clip frames through Native C mr_retouch_dsp.dll (Skin Smooth, 8-Band HSL, Curves, Dehaze, Clarity)
         and hand-drawn paint overlay at 150+ FPS!"""
         raw_dur = max(0.15, clip.trim_out - clip.trim_in)
         eff_dur = clip.effective_duration
-        pre_vf = self._build_clip_video_filters(clip, target_w, target_h, fps, skip_color=True, skip_geom=False)
+        pre_vf = self._build_clip_video_filters(clip, target_w, target_h, fps, skip_color=True, skip_geom=False, bg_fill=bg_fill)
 
         out_v_mp4 = os.path.join(self.work_dir(), f"v1_ret_{uuid.uuid4().hex[:6]}.mp4")
         dec_cmd = [
             FFMPEG_BIN, "-v", "quiet",
             "-ss", f"{clip.trim_in:.3f}", "-t", f"{raw_dur:.3f}",
             "-i", clip.source_path,
-            "-vf", pre_vf,
+            "-filter_complex", f"[0:v]{pre_vf}[vdec]",
+            "-map", "[vdec]",
             "-f", "rawvideo", "-pix_fmt", "bgra", "-",
         ]
         enc_cmd = [
@@ -1637,7 +1647,9 @@ class MRVideoEngine:
                     last_t = t_sec
         return peaks
 
-    def build_preview_audio_wav(self, clips, bgm_path=None, bgm_volume=0.75, bgm_fade_in=0.0, bgm_fade_out=0.0):
+    def build_preview_audio_wav(
+        self, clips, bgm_path=None, bgm_volume=0.75, bgm_fade_in=0.0, bgm_fade_out=0.0, bgm_auto_duck=False
+    ):
         """Rapidly mixes active V1 clip audio + BGM into a cached 44.1kHz stereo WAV for real-time sync playback."""
         has_bgm = bool(bgm_path and os.path.exists(bgm_path) and float(bgm_volume) > 0.01)
         has_clip_aud = any((not c.is_image) and c.has_audio and (not c.muted) and c.volume > 0.01 for c in (clips or []))
@@ -1720,13 +1732,23 @@ class MRVideoEngine:
                     bfo = min(float(bgm_fade_out), tot_dur * 0.45)
                     bgm_af.append(f"afade=t=out:st={max(0.0, tot_dur - bfo):.2f}:d={bfo:.2f}")
                 bgm_af.append("aresample=44100,aformat=channel_layouts=stereo")
+                if bgm_auto_duck and has_clip_aud:
+                    fc_mix = (
+                        f"[0:a]asplit=2[avoice][asc];"
+                        f"[1:a]{','.join(bgm_af)}[ab_raw];"
+                        f"[ab_raw][asc]sidechaincompress=threshold=0.025:ratio=7:attack=18:release=320:knee=2.5[ab];"
+                        f"[avoice][ab]amix=inputs=2:duration=first:dropout_transition=1[am]"
+                    )
+                else:
+                    fc_mix = (
+                        f"[1:a]{','.join(bgm_af)}[ab];"
+                        f"[0:a][ab]amix=inputs=2:duration=first:dropout_transition=1[am]"
+                    )
                 cmd_m = [
                     FFMPEG_BIN, "-y",
                     "-i", joined_wav,
                     "-stream_loop", "-1", "-i", bgm_path,
-                    "-filter_complex",
-                    f"[1:a]{','.join(bgm_af)}[ab];"
-                    f"[0:a][ab]amix=inputs=2:duration=first:dropout_transition=1[am]",
+                    "-filter_complex", fc_mix,
                     "-map", "[am]", "-t", f"{tot_dur:.3f}", "-ar", "44100", "-ac", "2", out_wav,
                 ]
                 subprocess.run(cmd_m, capture_output=True, creationflags=CREATE_NO_WINDOW, check=True)
@@ -1759,6 +1781,8 @@ class MRVideoEngine:
         bgm_fade_out=1.2,
         audio_denoise=False,
         audio_loudnorm=False,
+        bgm_auto_duck=False,
+        bg_fill="black",
         progress_cb=None,
     ):
         """Full Pro Multi-Track Render Pipeline:
@@ -1816,21 +1840,21 @@ class MRVideoEngine:
                         baked_qimg.save(baked_png, "PNG")
                         temp_files.append(baked_png)
                         src_path = baked_png
-                        base_vf = self._build_clip_video_filters(clip, target_w, target_h, fps, skip_color=True, skip_geom=True)
+                        base_vf = self._build_clip_video_filters(clip, target_w, target_h, fps, skip_color=True, skip_geom=True, bg_fill=bg_fill)
                     else:
-                        base_vf = self._build_clip_video_filters(clip, target_w, target_h, fps)
+                        base_vf = self._build_clip_video_filters(clip, target_w, target_h, fps, bg_fill=bg_fill)
                     cmd += ["-loop", "1", "-t", f"{eff_dur:.3f}", "-i", src_path]
                 else:
                     raw_dur = max(0.15, clip.trim_out - clip.trim_in)
                     if clip.has_advanced_retouch() and NATIVE_DSP.lib is not None:
-                        pre_mp4 = self._pre_develop_video_frames_mp4(clip, target_w, target_h, fps, bitrate)
+                        pre_mp4 = self._pre_develop_video_frames_mp4(clip, target_w, target_h, fps, bitrate, bg_fill=bg_fill)
                         if pre_mp4:
                             temp_files.append(pre_mp4)
                             cmd += ["-i", pre_mp4]
                             base_vf = "null"
                             pre_baked_video = True
                     if not pre_baked_video:
-                        base_vf = self._build_clip_video_filters(clip, target_w, target_h, fps)
+                        base_vf = self._build_clip_video_filters(clip, target_w, target_h, fps, bg_fill=bg_fill)
                         cmd += ["-ss", f"{clip.trim_in:.3f}", "-t", f"{raw_dur:.3f}", "-i", clip.source_path]
                         if clip.has_paint_overlay():
                             video_paint_png = self._render_fitted_paint_overlay_png(clip, target_w, target_h)
@@ -2171,10 +2195,19 @@ class MRVideoEngine:
                         bgm_af.append(f"afade=t=out:st={max(0.0, timeline_dur - bfo):.2f}:d={bfo:.2f}")
                     bgm_af.append("aresample=44100,aformat=channel_layouts=stereo")
                     ln_tail = ",loudnorm" if audio_loudnorm else ""
-                    fc_aud = (
-                        f"[1:a]{','.join(bgm_af)}[abgm];"
-                        f"[0:a][abgm]amix=inputs=2:duration=first:dropout_transition=1{ln_tail}[amixed]"
-                    )
+                    has_v1_voice = any((not c.is_image) and c.has_audio and (not c.muted) and c.volume > 0.01 for c in clips)
+                    if bgm_auto_duck and has_v1_voice:
+                        fc_aud = (
+                            f"[0:a]asplit=2[avoice][asc];"
+                            f"[1:a]{','.join(bgm_af)}[abgm_raw];"
+                            f"[abgm_raw][asc]sidechaincompress=threshold=0.025:ratio=7:attack=18:release=320:knee=2.5[abgm];"
+                            f"[avoice][abgm]amix=inputs=2:duration=first:dropout_transition=1{ln_tail}[amixed]"
+                        )
+                    else:
+                        fc_aud = (
+                            f"[1:a]{','.join(bgm_af)}[abgm];"
+                            f"[0:a][abgm]amix=inputs=2:duration=first:dropout_transition=1{ln_tail}[amixed]"
+                        )
                     cmd_fin += ["-filter_complex", fc_aud, "-map", "0:v:0", "-map", "[amixed]"]
                 else:
                     if audio_loudnorm:

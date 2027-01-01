@@ -152,6 +152,13 @@ def make_tool_icon(tool_id, active=False):
         p.setPen(QtGui.QPen(accent, 1.8, QtCore.Qt.SolidLine))
         p.drawLine(QtCore.QPointF(15.0, 13.0), QtCore.QPointF(15.0, 18.5))
         p.drawLine(QtCore.QPointF(12.2, 15.8), QtCore.QPointF(17.8, 15.8))
+    elif tool_id == "wand":
+        p.drawLine(QtCore.QPointF(4.2, 17.8), QtCore.QPointF(13.8, 8.2))
+        p.setPen(QtGui.QPen(accent, 1.8, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap))
+        p.drawLine(QtCore.QPointF(15.2, 3.2), QtCore.QPointF(15.2, 9.6))
+        p.drawLine(QtCore.QPointF(12.0, 6.4), QtCore.QPointF(18.4, 6.4))
+        p.drawLine(QtCore.QPointF(13.1, 4.3), QtCore.QPointF(17.3, 8.5))
+        p.drawLine(QtCore.QPointF(17.3, 4.3), QtCore.QPointF(13.1, 8.5))
     elif tool_id == "transform":
         p.setPen(QtGui.QPen(fg, 1.5, QtCore.Qt.DashLine))
         p.drawRect(QtCore.QRectF(5.0, 5.0, 12.0, 12.0))
@@ -626,6 +633,7 @@ class MRToolRail(QtWidgets.QFrame):
         ("render", "liquify", "tool_liquify", "tool_liquify_tip"),
         ("render", "picker", "tool_picker", "tool_picker_tip"),
         ("render", "select", "tool_select", "tool_select_tip"),
+        ("render", "wand", "tool_wand", "tool_wand_tip"),
         ("render", "transform", "tool_transform", "tool_transform_tip"),
         ("manga", "tone", "tool_tone", "tool_tone_tip"),
         ("manga", "bubble", "tool_bubble", "tool_bubble_tip"),
@@ -647,6 +655,7 @@ class MRToolRail(QtWidgets.QFrame):
         self._active_tool = "gpen"
         self._lasso_fill_mode = False
         self._select_lasso_mode = False
+        self._wand_layer_mode = False
         self._lang = "en"
 
         added_render_hdr = False
@@ -665,8 +674,8 @@ class MRToolRail(QtWidgets.QFrame):
 
             btn = QtWidgets.QToolButton(self)
             btn.setToolButtonStyle(QtCore.Qt.ToolButtonTextUnderIcon)
-            btn.setIconSize(QtCore.QSize(17, 17))
-            btn.setFixedSize(75, 35)
+            btn.setIconSize(QtCore.QSize(16, 16))
+            btn.setFixedSize(75, 34)
             btn.setCursor(QtCore.Qt.PointingHandCursor)
             btn.clicked.connect(lambda _=False, t=tid: self.toolSelected.emit(t))
             self.buttons[tid] = btn
@@ -676,8 +685,8 @@ class MRToolRail(QtWidgets.QFrame):
         self.btn_manga_fx = QtWidgets.QToolButton(self)
         self.btn_manga_fx.setToolButtonStyle(QtCore.Qt.ToolButtonTextUnderIcon)
         self.btn_manga_fx.setIcon(make_tool_icon("manga_fx", active=False))
-        self.btn_manga_fx.setIconSize(QtCore.QSize(17, 17))
-        self.btn_manga_fx.setFixedSize(75, 35)
+        self.btn_manga_fx.setIconSize(QtCore.QSize(16, 16))
+        self.btn_manga_fx.setFixedSize(75, 34)
         self.btn_manga_fx.setCursor(QtCore.Qt.PointingHandCursor)
         self.btn_manga_fx.setStyleSheet(
             "QToolButton { background-color: #222536; color: #C5D2EC; "
@@ -748,10 +757,11 @@ class MRToolRail(QtWidgets.QFrame):
             f"background-color: {bg_qcolor.name()}; border: 1px solid #4A5262; border-radius: 3px;"
         )
 
-    def set_active_tool(self, tool_id, lasso_fill=False, select_lasso=False):
+    def set_active_tool(self, tool_id, lasso_fill=False, select_lasso=False, wand_layer=False):
         self._active_tool = tool_id
         self._lasso_fill_mode = lasso_fill
         self._select_lasso_mode = select_lasso
+        self._wand_layer_mode = bool(wand_layer)
         for tid, btn in self.buttons.items():
             is_act = tid == tool_id
             btn.setIcon(make_tool_icon(tid, active=is_act))
@@ -777,6 +787,9 @@ class MRToolRail(QtWidgets.QFrame):
         if "select" in self.buttons:
             skey = "tool_lasso_select" if self._select_lasso_mode else "tool_select"
             self.buttons["select"].setText(s[skey])
+        if "wand" in self.buttons:
+            wkey = "tool_wand_layer" if self._wand_layer_mode else "tool_wand"
+            self.buttons["wand"].setText(s[wkey])
 
     def retranslate(self, lang):
         self._lang = lang
@@ -877,6 +890,7 @@ class MRLayerListWidget(QtWidgets.QListWidget):
 class MRLayerControl(QtWidgets.QFrame):
     addLayerRequested = QtCore.pyqtSignal(str)
     extractLineartClicked = QtCore.pyqtSignal()
+    layerHSLClicked = QtCore.pyqtSignal()
     duplicateClicked = QtCore.pyqtSignal()
     renameClicked = QtCore.pyqtSignal()
     deleteClicked = QtCore.pyqtSignal()
@@ -962,6 +976,7 @@ class MRLayerControl(QtWidgets.QFrame):
         self.act_add_glow = self.add_menu.addAction("Glow", lambda: self.addLayerRequested.emit("glow"))
         self.add_menu.addSeparator()
         self.act_extract_ink = self.add_menu.addAction("Extract Lineart", self.extractLineartClicked.emit)
+        self.act_layer_hsl = self.add_menu.addAction("Layer HSL (Ctrl+U)", self.layerHSLClicked.emit)
         self.btn_add_menu.setMenu(self.add_menu)
 
         add_wrap.addWidget(self.btn_add)
@@ -1163,6 +1178,8 @@ class MRLayerControl(QtWidgets.QFrame):
                 rlay.addWidget(name_lbl, 1)
 
                 badge_txt = badge_map.get(lyr.blend_mode, "")
+                if isinstance(getattr(lyr, "bubble_meta", None), dict):
+                    badge_txt = (badge_txt + " 💬").strip()
                 if lyr.alpha_locked or lyr.clip_alpha:
                     badge_txt = (badge_txt + " α").strip()
                 if lyr.locked:
@@ -1213,6 +1230,7 @@ class MRLayerControl(QtWidgets.QFrame):
         self.act_add_shadow.setText(s["menu_add_shadow"])
         self.act_add_glow.setText(s["menu_add_glow"])
         self.act_extract_ink.setText(s["menu_extract_ink"])
+        self.act_layer_hsl.setText("🎨 " + s["dlg_hsl_title"])
 
         self.btn_dup.setText(s["btn_dup_layer"])
         self.btn_dup.setToolTip(s["btn_dup_tip"])
@@ -1415,6 +1433,8 @@ class MRDrawBottomBar(QtWidgets.QFrame):
     resetRotationRequested = QtCore.pyqtSignal()
     symmetryModeChanged = QtCore.pyqtSignal(str)
     perspectiveModeChanged = QtCore.pyqtSignal(str)
+    expandSelectionClicked = QtCore.pyqtSignal()
+    shrinkSelectionClicked = QtCore.pyqtSignal()
     invertSelectionClicked = QtCore.pyqtSignal()
     deleteSelectionClicked = QtCore.pyqtSignal()
     clearSelectionClicked = QtCore.pyqtSignal()
@@ -1529,15 +1549,19 @@ class MRDrawBottomBar(QtWidgets.QFrame):
 
         lay.addWidget(self._vsep())
 
-        # --- Active Selection Actions (Invert / Clear Pixels / Deselect) ---
+        # --- Active Selection Actions (Expand / Shrink / Invert / Clear Pixels / Deselect) ---
+        self.btn_sel_exp = QtWidgets.QPushButton("扩边+2")
+        self.btn_sel_shr = QtWidgets.QPushButton("缩边-2")
         self.btn_sel_inv = QtWidgets.QPushButton("反选")
         self.btn_sel_del = QtWidgets.QPushButton("清空选区")
         self.btn_sel_clear = QtWidgets.QPushButton("取消选区")
-        for b in (self.btn_sel_inv, self.btn_sel_del, self.btn_sel_clear):
+        for b in (self.btn_sel_exp, self.btn_sel_shr, self.btn_sel_inv, self.btn_sel_del, self.btn_sel_clear):
             b.setCursor(QtCore.Qt.PointingHandCursor)
             b.setStyleSheet(btn_css)
             b.setEnabled(False)
             lay.addWidget(b)
+        self.btn_sel_exp.clicked.connect(self.expandSelectionClicked.emit)
+        self.btn_sel_shr.clicked.connect(self.shrinkSelectionClicked.emit)
         self.btn_sel_inv.clicked.connect(self.invertSelectionClicked.emit)
         self.btn_sel_del.clicked.connect(self.deleteSelectionClicked.emit)
         self.btn_sel_clear.clicked.connect(self.clearSelectionClicked.emit)
@@ -1588,7 +1612,8 @@ class MRDrawBottomBar(QtWidgets.QFrame):
 
     def set_selection_active(self, active):
         active = bool(active)
-        for b in (self.btn_sel_inv, self.btn_sel_del, self.btn_sel_clear):
+        sel_btns = (self.btn_sel_exp, self.btn_sel_shr, self.btn_sel_inv, self.btn_sel_del, self.btn_sel_clear)
+        for b in sel_btns:
             b.setEnabled(active)
         if active:
             hl = (
@@ -1596,7 +1621,7 @@ class MRDrawBottomBar(QtWidgets.QFrame):
                 "border-radius: 4px; padding: 3px 7px; font-size: 10px; font-weight: bold; }"
                 "QPushButton:hover { background-color: #2B527F; color: #FFFFFF; }"
             )
-            for b in (self.btn_sel_inv, self.btn_sel_del, self.btn_sel_clear):
+            for b in sel_btns:
                 b.setStyleSheet(hl)
         else:
             dis = (
@@ -1604,7 +1629,7 @@ class MRDrawBottomBar(QtWidgets.QFrame):
                 "border-radius: 4px; padding: 3px 7px; font-size: 10px; }"
                 "QPushButton:disabled { background-color: #1C1F27; color: #545D6E; border-color: #252933; }"
             )
-            for b in (self.btn_sel_inv, self.btn_sel_del, self.btn_sel_clear):
+            for b in sel_btns:
                 b.setStyleSheet(dis)
 
     def set_zoom_silent(self, zoom):
@@ -1642,6 +1667,8 @@ class MRDrawBottomBar(QtWidgets.QFrame):
         self.cmb_persp.setItemText(1, s["draw_persp_1pt"])
         self.cmb_persp.setItemText(2, s["draw_persp_2pt"])
         self.cmb_persp.blockSignals(False)
+        self.btn_sel_exp.setText(s["draw_sel_expand"])
+        self.btn_sel_shr.setText(s["draw_sel_shrink"])
         self.btn_sel_inv.setText(s["draw_sel_inv"])
         self.btn_sel_del.setText(s["draw_sel_del"])
         self.btn_sel_clear.setText(s["draw_sel_none"])
@@ -1713,8 +1740,9 @@ class MRShortcutsDialog(QtWidgets.QDialog):
             [
                 ("1 / 2 (B) / 4 / 5 / 6 / Q", "铅笔 / G笔 / 赛璐璐 / 柔喷枪 / 晕染笔 / 原生 C 画布液化笔"),
                 ("长按 E (松手弹回) / 点按 E", "临时橡皮（松开自动切回原画笔） / 常驻橡皮"),
-                ("F (再按切换) / G / T", "智能油漆桶 ⇄ 套索铺色 / 45° 网点笔 / 台词气泡"),
-                ("L / Ctrl+T (顶部手柄旋转)", "矩形⇄套索选区 / 图层或选区自由缩放与 360° 自由旋转"),
+                ("F (再按切换) / G / T", "智能油漆桶 ⇄ 套索铺色 / 45° 网点笔 / 可二次编辑矢量气泡字 (含系统字体)"),
+                ("W (再按切换) / L / Ctrl+T", "智能魔棒选区 (全层⇄单层) / 矩形⇄套索选区 / 360° 自由旋转变形"),
+                ("Ctrl+U / 底部 扩边+2 · 缩边-2", "当前层或选区实时色相·饱和度·单色着色 / 选区一键扩缩边"),
                 ("Ctrl+C / Ctrl+Shift+C / X / V", "复制当前层或选区 / 合并复制 / 剪切选区 / 从系统剪贴板粘贴"),
                 ("直接拖入文件 / 拖拽图层卡片", "拖入 PSD/图片自动建层 / 鼠标上下拖动图层卡片直接换序"),
                 ("Shift + 拖拽画笔", "拉出锋利直线（支持对称尺同步）"),
@@ -1727,8 +1755,9 @@ class MRShortcutsDialog(QtWidgets.QDialog):
             else [
                 ("1 / 2 (B) / 4 / 5 / 6 / Q", "Pencil / G-Pen / Cel Shade / Airbrush / Blender / C Liquify"),
                 ("Hold E (spring-back) / Tap E", "Temporary Eraser (release -> back to brush) / Eraser"),
-                ("F (tap again) / G / T", "Smart Flood Fill ⇄ Lasso Fill / Halftone / Speech Bubble"),
-                ("L / Ctrl+T (Rotation Handle)", "Rect⇄Lasso Selection / Free Scale & 360° Free Rotate"),
+                ("F (tap again) / G / T", "Smart Flood Fill ⇄ Lasso Fill / Halftone / Re-Editable Vector Bubble"),
+                ("W (tap again) / L / Ctrl+T", "Magic Wand (All⇄Layer) / Rect⇄Lasso Selection / 360° Free Rotate"),
+                ("Ctrl+U / Expand+2 · Shrink-2", "Live Layer Hue·Saturation·Colorize / Expand or Shrink Selection"),
                 ("Ctrl+C / Ctrl+Shift+C / X / V", "Copy Layer or Selection / Copy Merged / Cut / Paste"),
                 ("Drag Files / Drag Layer Cards", "Drop PSD or images as layers / Drag layer rows to reorder"),
                 ("Shift + Drag Brush", "Snap Crisp Straight Line"),

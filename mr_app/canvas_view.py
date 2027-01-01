@@ -26,6 +26,8 @@ class MRCanvasView(QtWidgets.QWidget):
         self.current_tool = "gpen"
         self.lasso_fill_mode = False
         self.select_lasso_mode = False  # False=Rect Marquee, True=Free Lasso Selection
+        self.wand_layer_only = False    # False=Sample Composite Visible, True=Sample Active Layer Only
+        self.wand_tolerance = 32
         self.brush_size = 10.0
         self.brush_opacity = 1.0
         self.stabilizer_level = 2  # 0=Off, 2=Smooth, 3=Max
@@ -255,6 +257,111 @@ class MRCanvasView(QtWidgets.QWidget):
         self.set_selection_path(inv)
         return True
 
+    def _mask8_to_qpath(self, mask_qimg):
+        path = QtGui.QPainterPath()
+        path.setFillRule(QtCore.Qt.OddEvenFill)
+        if mask_qimg is None or mask_qimg.isNull() or NATIVE_DSP.lib is None:
+            return path
+        if not hasattr(NATIVE_DSP.lib, "mr_trace_mask_contours"):
+            return path
+        w, h = mask_qimg.width(), mask_qimg.height()
+        bpl = mask_qimg.bytesPerLine()
+        max_ints = max(32768, min(1048576, (w + h) * 32))
+        out_buf = (ctypes.c_int32 * max_ints)()
+        loops = NATIVE_DSP.lib.mr_trace_mask_contours(
+            ctypes.c_void_p(int(mask_qimg.bits())),
+            w, h, bpl,
+            ctypes.byref(out_buf),
+            max_ints,
+        )
+        if loops <= 0:
+            return path
+        pos = 0
+        while pos < max_ints:
+            n_pts = int(out_buf[pos])
+            pos += 1
+            if n_pts <= 0 or pos + n_pts * 2 > max_ints:
+                break
+            x0 = float(out_buf[pos])
+            y0 = float(out_buf[pos + 1])
+            pos += 2
+            path.moveTo(x0, y0)
+            for _ in range(n_pts - 1):
+                xi = float(out_buf[pos])
+                yi = float(out_buf[pos + 1])
+                pos += 2
+                path.lineTo(xi, yi)
+            path.closeSubpath()
+        return path
+
+    def magic_wand_select_at(self, sx, sy, add_to_existing=False):
+        if self.document is None or NATIVE_DSP.lib is None or not hasattr(NATIVE_DSP.lib, "mr_magic_wand_mask"):
+            return False
+        w, h = self.document.width, self.document.height
+        if not (0 <= sx < w and 0 <= sy < h):
+            return False
+        act = self.document.active_layer()
+        ref_src = (act.image if (self.wand_layer_only and act is not None) else self.document.composite_image)
+        ref_argb = (
+            ref_src
+            if ref_src.format() in (QtGui.QImage.Format_ARGB32, QtGui.QImage.Format_ARGB32_Premultiplied)
+            else ref_src.convertToFormat(QtGui.QImage.Format_ARGB32_Premultiplied)
+        )
+        mask = QtGui.QImage(w, h, QtGui.QImage.Format_Grayscale8)
+        cnt = NATIVE_DSP.lib.mr_magic_wand_mask(
+            ctypes.c_void_p(int(ref_argb.bits())),
+            ctypes.c_void_p(int(mask.bits())),
+            w, h,
+            ref_argb.bytesPerLine(),
+            mask.bytesPerLine(),
+            int(sx), int(sy),
+            int(self.wand_tolerance),
+            1,
+        )
+        if cnt <= 0:
+            self.clear_selection()
+            return False
+        new_path = self._mask8_to_qpath(mask)
+        if new_path.isEmpty():
+            self.clear_selection()
+            return False
+        if add_to_existing and self.has_selection():
+            new_path = self.selection_path.united(new_path)
+        self.set_selection_path(new_path)
+        return True
+
+    def modify_selection_radius(self, delta_px):
+        if (
+            self.document is None
+            or not self.has_selection()
+            or delta_px == 0
+            or NATIVE_DSP.lib is None
+            or not hasattr(NATIVE_DSP.lib, "mr_morphology_mask8")
+        ):
+            return False
+        w, h = self.document.width, self.document.height
+        src_m = QtGui.QImage(w, h, QtGui.QImage.Format_Grayscale8)
+        src_m.fill(0)
+        p = QtGui.QPainter(src_m)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, False)
+        p.fillPath(self.selection_path, QtGui.QColor(255, 255, 255))
+        p.end()
+
+        dst_m = QtGui.QImage(w, h, QtGui.QImage.Format_Grayscale8)
+        NATIVE_DSP.lib.mr_morphology_mask8(
+            ctypes.c_void_p(int(src_m.bits())),
+            ctypes.c_void_p(int(dst_m.bits())),
+            w, h,
+            src_m.bytesPerLine(),
+            int(delta_px),
+        )
+        new_path = self._mask8_to_qpath(dst_m)
+        if new_path.isEmpty():
+            self.clear_selection()
+            return False
+        self.set_selection_path(new_path)
+        return True
+
     def delete_selection_pixels(self):
         if self.document is None or not self.has_selection():
             return False
@@ -289,12 +396,13 @@ class MRCanvasView(QtWidgets.QWidget):
         p.drawImage(r, pre_img, r)
         p.end()
 
-    def set_tool(self, tool_id, lasso_fill=False, select_lasso=False):
+    def set_tool(self, tool_id, lasso_fill=False, select_lasso=False, wand_layer=False):
         if self.current_tool == "transform" and tool_id != "transform":
             self.commit_transform()
         self.current_tool = tool_id
         self.lasso_fill_mode = bool(lasso_fill)
         self.select_lasso_mode = bool(select_lasso)
+        self.wand_layer_only = bool(wand_layer)
         if tool_id == "transform":
             self.begin_transform()
         self.update()
@@ -750,6 +858,14 @@ class MRCanvasView(QtWidgets.QWidget):
             self._sel_cur_rect = QtCore.QRectF(dpos, dpos)
             self._sel_lasso_pts = [QtCore.QPointF(dpos)]
             self.update()
+            return
+
+        if self.current_tool == "wand":
+            self.magic_wand_select_at(
+                int(dpos.x()),
+                int(dpos.y()),
+                add_to_existing=bool(modifiers & QtCore.Qt.ShiftModifier),
+            )
             return
 
         if self.current_tool == "transform":

@@ -211,6 +211,45 @@ class _NativeDSPBridge:
                     lib.mr_get_parallel_worker_count.argtypes = []
                     lib.mr_get_parallel_worker_count.restype = ctypes.c_int
 
+                if hasattr(lib, "mr_adjust_layer_hsl"):
+                    lib.mr_adjust_layer_hsl.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int,
+                    ]
+                    lib.mr_adjust_layer_hsl.restype = ctypes.c_int
+
+                if hasattr(lib, "mr_apply_bloom_and_halation"):
+                    lib.mr_apply_bloom_and_halation.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_float, ctypes.c_float,
+                    ]
+                    lib.mr_apply_bloom_and_halation.restype = ctypes.c_int
+
+                if hasattr(lib, "mr_morphology_mask8"):
+                    lib.mr_morphology_mask8.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    ]
+                    lib.mr_morphology_mask8.restype = ctypes.c_int
+
+                if hasattr(lib, "mr_magic_wand_mask"):
+                    lib.mr_magic_wand_mask.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    ]
+                    lib.mr_magic_wand_mask.restype = ctypes.c_int
+
+                if hasattr(lib, "mr_trace_mask_contours"):
+                    lib.mr_trace_mask_contours.argtypes = [
+                        ctypes.c_void_p,
+                        ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                        ctypes.c_void_p, ctypes.c_int,
+                    ]
+                    lib.mr_trace_mask_contours.restype = ctypes.c_int
+
                 self.lib = lib
                 break
             except Exception:
@@ -306,8 +345,10 @@ def export_params_as_cube_lut(params, out_path, lut_size=17, title="MR_Custom_Gr
                 rv = int(round((ri / span) * 255.0))
                 hald.setPixel(gi * n + ri, bi, QtGui.qRgba(rv, gv, bv, 255))
 
-    # Clone without vignette/grain/spatial masks/blur so only pure 3D color transform is baked
+    # Clone without vignette/grain/spatial masks/blur/bloom/halation so only pure 3D color transform is baked
     clean_p = params.clone()
+    clean_p.bloom = 0
+    clean_p.halation = 0
     clean_p.vignette = 0
     clean_p.grain = 0
     clean_p.skin_smooth = 0
@@ -567,6 +608,8 @@ class RetouchParams:
         self.skin_even = 0     # 0 .. 100 (Portrait skin tone evening & redness calm)
         self.anti_shine = 0    # 0 .. 100 (Portrait T-zone specular anti-shine matte)
         self.ca_defringe = 0   # 0 .. 100 (Lens purple/green chromatic aberration defringe)
+        self.bloom = 0         # 0 .. 100 (Dreamy Pro-Mist / Anime Orton highlight bloom glow)
+        self.halation = 0      # 0 .. 100 (Kodak Vision3 warm red-orange film highlight halation)
 
         # 4-Channel Spline Tone Curves: Master RGB, Red, Green, Blue
         self.curves = {
@@ -632,7 +675,7 @@ class RetouchParams:
         for attr in (
             "temp", "tint", "exposure", "contrast", "highlights", "shadows",
             "whites", "blacks", "vibrance", "saturation",
-            "skin_smooth", "skin_even", "anti_shine", "ca_defringe",
+            "skin_smooth", "skin_even", "anti_shine", "ca_defringe", "bloom", "halation",
             "clarity", "dehaze", "sharpen", "denoise", "vignette", "grain",
             "wheel_balance", "wheel_blending",
             "cube_lut_path", "cube_lut_strength",
@@ -705,6 +748,7 @@ class RetouchParams:
             "vibrance": self.vibrance, "saturation": self.saturation,
             "skin_smooth": self.skin_smooth, "skin_even": self.skin_even,
             "anti_shine": self.anti_shine, "ca_defringe": self.ca_defringe,
+            "bloom": self.bloom, "halation": self.halation,
             "clarity": self.clarity,
             "dehaze": self.dehaze, "sharpen": self.sharpen,
             "denoise": self.denoise, "vignette": self.vignette, "grain": self.grain,
@@ -725,7 +769,7 @@ class RetouchParams:
         for attr in (
             "preset_id", "temp", "tint", "exposure", "contrast", "highlights", "shadows",
             "whites", "blacks", "vibrance", "saturation",
-            "skin_smooth", "skin_even", "anti_shine", "ca_defringe",
+            "skin_smooth", "skin_even", "anti_shine", "ca_defringe", "bloom", "halation",
             "clarity", "dehaze", "sharpen", "denoise", "vignette", "grain",
             "wheel_balance", "wheel_blending", "cube_lut_path", "cube_lut_strength",
         ):
@@ -1330,6 +1374,19 @@ def apply_retouch_params_to_qimage(src_argb, params, allow_mask_overlay=False, b
                 params.skin_even / 100.0,
                 params.anti_shine / 100.0,
                 params.ca_defringe / 100.0,
+            )
+
+        # Stage 1.6: Multi-Core Native C Dreamy Bloom (Pro-Mist / Anime Glow) & Film Red Halation
+        if (
+            (getattr(params, "bloom", 0) > 0 or getattr(params, "halation", 0) > 0)
+            and hasattr(NATIVE_DSP.lib, "mr_apply_bloom_and_halation")
+        ):
+            NATIVE_DSP.lib.mr_apply_bloom_and_halation(
+                ctypes.c_void_p(d_ptr),
+                ctypes.c_void_p(d_ptr),
+                w, h, bpl,
+                getattr(params, "bloom", 0) / 100.0,
+                getattr(params, "halation", 0) / 100.0,
             )
 
         # Stage 2: 3-Way Color Grading Wheels + Photoshop Selective Color CMYK + Trilinear .cube 3D LUT

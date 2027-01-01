@@ -142,7 +142,7 @@ class MRAudioPreviewWarmThread(QtCore.QThread):
 
     previewWavReady = QtCore.pyqtSignal(object, str)
 
-    def __init__(self, engine, sig, clips, bgm_path, bgm_vol, bgm_fi, bgm_fo, parent=None):
+    def __init__(self, engine, sig, clips, bgm_path, bgm_vol, bgm_fi, bgm_fo, bgm_auto_duck=False, parent=None):
         super().__init__(parent)
         self.engine = engine
         self.sig = sig
@@ -151,6 +151,7 @@ class MRAudioPreviewWarmThread(QtCore.QThread):
         self.bgm_vol = float(bgm_vol)
         self.bgm_fi = float(bgm_fi)
         self.bgm_fo = float(bgm_fo)
+        self.bgm_auto_duck = bool(bgm_auto_duck)
 
     def run(self):
         if self.isInterruptionRequested():
@@ -158,6 +159,7 @@ class MRAudioPreviewWarmThread(QtCore.QThread):
         wav = self.engine.build_preview_audio_wav(
             self.clips, self.bgm_path, self.bgm_vol,
             bgm_fade_in=self.bgm_fi, bgm_fade_out=self.bgm_fo,
+            bgm_auto_duck=self.bgm_auto_duck,
         )
         if wav and os.path.exists(wav) and not self.isInterruptionRequested():
             self.previewWavReady.emit(self.sig, wav)
@@ -186,6 +188,8 @@ class MRVideoExportThread(QtCore.QThread):
         subtitle_segments=None,
         bgm_fade_in=0.0,
         bgm_fade_out=1.2,
+        bgm_auto_duck=False,
+        bg_fill="black",
         parent=None,
     ):
         super().__init__(parent)
@@ -205,6 +209,8 @@ class MRVideoExportThread(QtCore.QThread):
         self.bgm_fade_out = float(bgm_fade_out)
         self.audio_denoise = audio_denoise
         self.audio_loudnorm = audio_loudnorm
+        self.bgm_auto_duck = bool(bgm_auto_duck)
+        self.bg_fill = bg_fill or "black"
 
     def run(self):
         try:
@@ -223,6 +229,8 @@ class MRVideoExportThread(QtCore.QThread):
                 bgm_fade_out=self.bgm_fade_out,
                 audio_denoise=self.audio_denoise,
                 audio_loudnorm=self.audio_loudnorm,
+                bgm_auto_duck=self.bgm_auto_duck,
+                bg_fill=self.bg_fill,
                 progress_cb=lambda pct: self.progressChanged.emit(int(pct)),
             )
             self.exportFinished.emit(bool(ok), self.output_path, "")

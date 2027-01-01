@@ -26,10 +26,12 @@ from .retouch_engine import NATIVE_DSP
 from .retouch_studio_ui import MRRetouchStudioWorkspace
 from .async_workers import MRAutoSaveManager
 from .manga_tools import (
+    MRLayerHSLDialog,
     MRMangaFXDialog,
     MRReferencePinboard,
     MRSlicerExportDialog,
     MRSpeechBubbleDialog,
+    apply_layer_hsl_qimage,
     slice_qimage_to_folder,
 )
 
@@ -377,6 +379,8 @@ class MRMainWindow(QtWidgets.QMainWindow):
         self.draw_bottom_bar.resetRotationRequested.connect(self.canvas.reset_rotation)
         self.draw_bottom_bar.symmetryModeChanged.connect(self.canvas.set_symmetry_mode)
         self.draw_bottom_bar.perspectiveModeChanged.connect(self.canvas.set_perspective_mode)
+        self.draw_bottom_bar.expandSelectionClicked.connect(lambda: self._modify_draw_selection(2))
+        self.draw_bottom_bar.shrinkSelectionClicked.connect(lambda: self._modify_draw_selection(-2))
         self.draw_bottom_bar.invertSelectionClicked.connect(self._invert_draw_selection)
         self.draw_bottom_bar.deleteSelectionClicked.connect(self._delete_draw_selection)
         self.draw_bottom_bar.clearSelectionClicked.connect(self.canvas.clear_selection)
@@ -399,6 +403,7 @@ class MRMainWindow(QtWidgets.QMainWindow):
 
         self.layer_control.addLayerRequested.connect(self.add_layer)
         self.layer_control.extractLineartClicked.connect(self.extract_active_lineart)
+        self.layer_control.layerHSLClicked.connect(self.open_layer_hsl_dialog)
         self.layer_control.duplicateClicked.connect(self.duplicate_layer)
         self.layer_control.renameClicked.connect(self.rename_layer)
         self.layer_control.deleteClicked.connect(self.delete_layer)
@@ -430,6 +435,8 @@ class MRMainWindow(QtWidgets.QMainWindow):
             ("T", lambda: self.select_tool("bubble")),
             ("P", lambda: self.select_tool("picker")),
             ("L", lambda: self.select_tool("select")),
+            ("W", lambda: self.select_tool("wand")),
+            ("Ctrl+U", self.open_layer_hsl_dialog),
             ("Ctrl+D", self.canvas.clear_selection),
             ("Ctrl+Shift+I", self._invert_draw_selection),
             ("Ctrl+T", lambda: self.select_tool("transform")),
@@ -1141,25 +1148,49 @@ class MRMainWindow(QtWidgets.QMainWindow):
 
         if tool_id == "fill":
             lasso = (not self.canvas.lasso_fill_mode) if prev == "fill" else False
-            self.canvas.set_tool("fill", lasso_fill=lasso, select_lasso=self.canvas.select_lasso_mode)
-            self.tool_rail.set_active_tool("fill", lasso_fill=lasso, select_lasso=self.canvas.select_lasso_mode)
+            self.canvas.set_tool(
+                "fill", lasso_fill=lasso, select_lasso=self.canvas.select_lasso_mode, wand_layer=self.canvas.wand_layer_only
+            )
+            self.tool_rail.set_active_tool(
+                "fill", lasso_fill=lasso, select_lasso=self.canvas.select_lasso_mode, wand_layer=self.canvas.wand_layer_only
+            )
             self._update_draw_status_badge()
             return
 
         if tool_id == "select":
             sel_lasso = (not self.canvas.select_lasso_mode) if prev == "select" else False
-            self.canvas.set_tool("select", lasso_fill=False, select_lasso=sel_lasso)
-            self.tool_rail.set_active_tool("select", lasso_fill=False, select_lasso=sel_lasso)
+            self.canvas.set_tool(
+                "select", lasso_fill=False, select_lasso=sel_lasso, wand_layer=self.canvas.wand_layer_only
+            )
+            self.tool_rail.set_active_tool(
+                "select", lasso_fill=False, select_lasso=sel_lasso, wand_layer=self.canvas.wand_layer_only
+            )
             self._update_draw_status_badge()
             return
 
-        self.canvas.set_tool(tool_id, lasso_fill=False, select_lasso=self.canvas.select_lasso_mode)
-        self.tool_rail.set_active_tool(tool_id, lasso_fill=False, select_lasso=self.canvas.select_lasso_mode)
+        if tool_id == "wand":
+            w_layer = (not self.canvas.wand_layer_only) if prev == "wand" else False
+            self.canvas.set_tool("wand", lasso_fill=False, select_lasso=self.canvas.select_lasso_mode, wand_layer=w_layer)
+            self.tool_rail.set_active_tool("wand", lasso_fill=False, select_lasso=self.canvas.select_lasso_mode, wand_layer=w_layer)
+            self._update_draw_status_badge()
+            return
+
+        self.canvas.set_tool(
+            tool_id, lasso_fill=False, select_lasso=self.canvas.select_lasso_mode, wand_layer=self.canvas.wand_layer_only
+        )
+        self.tool_rail.set_active_tool(
+            tool_id, lasso_fill=False, select_lasso=self.canvas.select_lasso_mode, wand_layer=self.canvas.wand_layer_only
+        )
         if tool_id in self.tool_sizes:
             sz = self.tool_sizes[tool_id]
             self.canvas.brush_size = float(sz)
             self.top_bar.set_brush_values_silent(sz, self.canvas.brush_opacity * 100.0)
         self._update_draw_status_badge()
+
+    def _modify_draw_selection(self, delta_px):
+        if self.canvas.modify_selection_radius(delta_px):
+            key = "toast_sel_expanded" if delta_px > 0 else "toast_sel_shrunk"
+            self.show_toast(STRINGS[self.lang][key])
 
     def _invert_draw_selection(self):
         if self.canvas.invert_selection():
@@ -1336,6 +1367,8 @@ class MRMainWindow(QtWidgets.QMainWindow):
             t_key = "tool_lasso_fill"
         elif self.canvas.current_tool == "select" and self.canvas.select_lasso_mode:
             t_key = "tool_lasso_select"
+        elif self.canvas.current_tool == "wand" and self.canvas.wand_layer_only:
+            t_key = "tool_wand_layer"
         t_lbl = s.get(t_key, self.canvas.current_tool)
         n_lyr = len(self.document.layers)
         lyr_unit = "层" if self.lang == "zh" else "L"
@@ -1486,9 +1519,49 @@ class MRMainWindow(QtWidgets.QMainWindow):
         self.set_foreground_color(qcolor)
         self.color_panel.set_color(qcolor, emit=False)
 
+    def _find_editable_bubble_layer_at(self, doc_pt):
+        if self.document is None:
+            return None
+        act = self.document.active_layer()
+        if act is not None and act.visible and not act.locked and isinstance(getattr(act, "bubble_meta", None), dict):
+            m = act.bubble_meta
+            bw = float(m.get("bubble_w", 300)) * 0.62
+            bh = float(m.get("bubble_h", 420)) * 0.62
+            if abs(doc_pt.x() - float(m.get("cx", 0))) <= bw and abs(doc_pt.y() - float(m.get("cy", 0))) <= bh:
+                return act
+        for lyr in reversed(self.document.layers):
+            if not lyr.visible or lyr.locked or not isinstance(getattr(lyr, "bubble_meta", None), dict):
+                continue
+            m = lyr.bubble_meta
+            bw = float(m.get("bubble_w", 300)) * 0.58
+            bh = float(m.get("bubble_h", 420)) * 0.58
+            if abs(doc_pt.x() - float(m.get("cx", 0))) <= bw and abs(doc_pt.y() - float(m.get("cy", 0))) <= bh:
+                return lyr
+        return None
+
     def open_speech_bubble_at(self, doc_pt):
         if self.document is None:
             return
+        edit_lyr = self._find_editable_bubble_layer_at(doc_pt)
+        if edit_lyr is not None:
+            old_meta = edit_lyr.bubble_meta
+            center_pt = QtCore.QPointF(float(old_meta.get("cx", doc_pt.x())), float(old_meta.get("cy", doc_pt.y())))
+            dlg = MRSpeechBubbleDialog(
+                lang=self.lang,
+                default_color=old_meta.get("ink_color", self.canvas.fg_color.name()),
+                initial_meta=old_meta,
+                parent=self,
+            )
+            if dlg.exec_() == QtWidgets.QDialog.Accepted:
+                self.document.push_undo(edit_lyr)
+                edit_lyr.image = dlg.build_for_canvas(self.document.width, self.document.height, center_pt)
+                edit_lyr.bubble_meta = dlg.export_bubble_meta(center_pt)
+                self.document.set_active_index(self.document.layers.index(edit_lyr))
+                self.document.recomposite_all()
+                self._refresh_layers_ui()
+                self.show_toast(STRINGS[self.lang]["toast_bubble_updated"] + edit_lyr.name)
+            return
+
         dlg = MRSpeechBubbleDialog(
             lang=self.lang,
             default_color=self.canvas.fg_color.name(),
@@ -1499,9 +1572,24 @@ class MRMainWindow(QtWidgets.QMainWindow):
             lyr_name = "台词气泡_Bubble" if self.lang == "zh" else "Speech_Bubble"
             lyr = self.document.add_layer("ink", name=lyr_name)
             lyr.image = bubble_img
+            lyr.bubble_meta = dlg.export_bubble_meta(doc_pt)
             self.document.recomposite_all()
             self._refresh_layers_ui()
             self.show_toast(STRINGS[self.lang]["toast_manga_layer"] + lyr.name)
+
+    def open_layer_hsl_dialog(self):
+        if self.document is None:
+            return
+        if self.canvas._tx_active:
+            self.canvas.commit_transform()
+        lyr = self.document.active_layer()
+        if lyr is None or lyr.locked or lyr.is_paper or not lyr.visible:
+            return
+        clip_p = self.canvas.selection_path if self.canvas.has_selection() else None
+        dlg = MRLayerHSLDialog(self.document, lyr, clip_path=clip_p, lang=self.lang, parent=self)
+        if dlg.exec_() == QtWidgets.QDialog.Accepted:
+            self._refresh_layers_ui()
+            self.show_toast(STRINGS[self.lang]["toast_layer_hsl_done"])
 
     def open_manga_fx_dialog(self):
         if self.document is None:
@@ -3472,6 +3560,242 @@ def _run_automated_verify(win, splash, verify_dir):
         rs.session.modified = False
         vs.modified = False
 
+        # ==============================================================================================
+        # v6 Pro Creative Ceiling Suite Verification (Magic Wand + Expand/Shrink, Re-Editable Vector
+        # Speech Bubbles + System Fonts, Live Ctrl+U Layer HSL/Colorize, Multi-Core C Bloom & Halation,
+        # and Video Frosted-Glass Blur Aspect Backdrop + BGM Voice Auto-Ducking!)
+        # ==============================================================================================
+
+        # (V6-1) Magic Wand Smart Selection ('W', Composite Visible Reference) + Expand (+2px) / Shrink (-2px)
+        win.top_bar._switch_mode_ui("draw")
+        win.apply_language("zh")
+        win._new_default_canvas(1500, 2100)
+        win.canvas.fit_to_view()
+        ink_l = win.document.layers[-1]  # Lineart layer on top
+        p_w = QtGui.QPainter(ink_l.image)
+        p_w.setPen(QtGui.QPen(QtGui.QColor("#141518"), 12.0, QtCore.Qt.SolidLine, QtCore.Qt.SquareCap, QtCore.Qt.MiterJoin))
+        p_w.setBrush(QtCore.Qt.NoBrush)
+        p_w.drawRect(360, 420, 520, 440)
+        p_w.end()
+        win.document.recomposite_all()
+
+        # Switch active layer to Base_Color below Lineart and run composite-referencing Magic Wand inside frame!
+        win.document.set_active_index(1)
+        win.select_tool("wand")
+        wand_hit = win.canvas.magic_wand_select_at(620, 640)
+        br_w0 = win.canvas.selection_path.boundingRect()
+        wand_bounded_ok = (
+            wand_hit
+            and win.canvas.has_selection()
+            and 350 <= br_w0.left() <= 380
+            and 860 <= br_w0.right() <= 895
+            and not win.canvas.selection_path.contains(QtCore.QPointF(80.0, 80.0))
+        )
+        win.canvas.modify_selection_radius(2)
+        br_exp = win.canvas.selection_path.boundingRect()
+        win.canvas.modify_selection_radius(-4)
+        br_shr = win.canvas.selection_path.boundingRect()
+        wand_expand_shrink_ok = bool(
+            wand_bounded_ok
+            and br_exp.width() >= br_w0.width() + 3.0
+            and br_shr.width() <= br_exp.width() - 6.0
+        )
+
+        # (V6-2) Re-Editable Non-Destructive Vector Speech Bubble + System Fonts + .mrp Metadata Persistence
+        b_pt = QtCore.QPointF(1080.0, 520.0)
+        b_dlg1 = MRSpeechBubbleDialog(lang="zh", default_color="#141518", parent=win)
+        b_dlg1.edit_text.setPlainText("初版台词\n可重编辑")
+        b_dlg1.cmb_font.setCurrentFont(QtGui.QFont("SimHei"))
+        b_lyr = win.document.add_layer("ink", name="台词气泡_Editable")
+        b_lyr.image = b_dlg1.build_for_canvas(win.document.width, win.document.height, b_pt)
+        b_lyr.bubble_meta = b_dlg1.export_bubble_meta(b_pt)
+        b_dlg1.close()
+        win.document.recomposite_all()
+
+        mrp_bubble_tmp = os.path.join(verify_dir, "_tmp_editable_bubble.mrp")
+        extra_tmp.append(mrp_bubble_tmp)
+        win.document.save_project(mrp_bubble_tmp)
+        reloaded_b_doc = MRDocument.load_file(mrp_bubble_tmp)
+        win._bind_document(reloaded_b_doc)
+        found_b_lyr = win._find_editable_bubble_layer_at(b_pt)
+        editable_bubble_ok = False
+        if found_b_lyr is not None and isinstance(found_b_lyr.bubble_meta, dict):
+            b_dlg2 = MRSpeechBubbleDialog(lang="zh", initial_meta=found_b_lyr.bubble_meta, parent=win)
+            prefill_ok = ("初版台词" in b_dlg2.edit_text.toPlainText())
+            b_dlg2.edit_text.setPlainText("决战开幕！\n无损改字")
+            b_dlg2.cmb_style.setCurrentIndex(1)  # Action Shout Burst
+            win.document.push_undo(found_b_lyr)
+            found_b_lyr.image = b_dlg2.build_for_canvas(win.document.width, win.document.height, b_pt)
+            found_b_lyr.bubble_meta = b_dlg2.export_bubble_meta(b_pt)
+            b_dlg2.close()
+            win.document.recomposite_all()
+            editable_bubble_ok = bool(
+                prefill_ok
+                and found_b_lyr.bubble_meta.get("style") == "shout"
+                and "无损改字" in found_b_lyr.bubble_meta.get("text", "")
+            )
+
+        # (V6-3) Live Ctrl+U Layer Hue / Saturation / Lightness / Colorize (Multi-Core C + COW Undo)
+        win.document.set_active_index(1)
+        win.canvas.wand_layer_only = False
+        win.tool_rail.set_active_tool("wand", wand_layer=False)
+        win.canvas.magic_wand_select_at(620, 640)
+        base_hsl_lyr = win.document.active_layer()
+        p_fill_w = QtGui.QPainter(base_hsl_lyr.image)
+        p_fill_w.fillPath(win.canvas.selection_path, QtGui.QColor("#E02838"))
+        p_fill_w.end()
+        win.document.recomposite_all()
+        win.canvas.clear_selection()
+
+        hsl_dlg = MRLayerHSLDialog(win.document, base_hsl_lyr, lang="zh", parent=win)
+        hsl_dlg.sld_hue.setValue(125)
+        hsl_dlg.sld_sat.setValue(15)
+        live_c = QtGui.QColor.fromRgba(base_hsl_lyr.image.pixel(620, 640))
+        live_shifted_green = (live_c.green() > 150 and live_c.red() < 90)
+
+        # Capture bilingual Drawing v6 UI screenshots showing Magic Wand, 扩边+2/缩边-2, 💬 Bubble badge & Ctrl+U live preview
+        win.canvas.magic_wand_select_at(620, 640)
+        win.toast_lbl.hide()
+        hsl_dlg.show()
+        v6_draw_zh_png = os.path.join(verify_dir, "mr_v6_draw_wand_hsl_zh.png")
+        v6_draw_en_png = os.path.join(verify_dir, "mr_v6_draw_wand_hsl_en.png")
+        v6_ctrl_u_png = os.path.join(verify_dir, "mr_v6_ctrl_u_hsl_zh.png")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(30)
+        win.grab().save(v6_draw_zh_png)
+        hsl_dlg.grab().save(v6_ctrl_u_png)
+        hsl_dlg.commit_and_accept()
+
+        win.apply_language("en")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(30)
+        win.grab().save(v6_draw_en_png)
+        win.apply_language("zh")
+
+        win.do_undo()
+        undone_c = QtGui.QColor.fromRgba(win.document.active_layer().image.pixel(620, 640))
+        hsl_undo_red = (undone_c.red() > 180 and undone_c.green() < 80)
+        win.do_redo()
+        redone_c = QtGui.QColor.fromRgba(win.document.active_layer().image.pixel(620, 640))
+
+        # Test Colorize monochrome tinting on dark lineart pixel
+        ink_sample = QtGui.QImage(64, 64, QtGui.QImage.Format_ARGB32_Premultiplied)
+        ink_sample.fill(QtGui.QColor(48, 48, 48, 255))
+        tinted_ink = apply_layer_hsl_qimage(ink_sample, hue_deg=212.0, sat_pct=40, lum_pct=15, colorize=True)
+        tc = QtGui.QColor.fromRgba(tinted_ink.pixel(32, 32))
+        colorize_blue_ok = (tc.blue() > tc.red() + 35)
+        ctrl_u_hsl_ok = bool(live_shifted_green and hsl_undo_red and redone_c.green() > 150 and colorize_blue_ok)
+
+        # (V6-4) Multi-Core Native C Dreamy Bloom (Pro-Mist Glow) & Analog Film Red Halation in Retouch
+        bh_src = QtGui.QImage(320, 240, QtGui.QImage.Format_ARGB32)
+        bh_src.fill(QtGui.QColor(16, 20, 28))
+        p_bh = QtGui.QPainter(bh_src)
+        p_bh.fillRect(130, 90, 60, 60, QtGui.QColor(252, 252, 252))
+        p_bh.end()
+        rp_bh = _RP()
+        rp_bh.bloom = 72
+        rp_bh.halation = 85
+        bh_out = _apply_rp(bh_src, rp_bh)
+        rim_px = QtGui.QColor.fromRgba(bh_out.pixel(123, 120))
+        far_px = QtGui.QColor.fromRgba(bh_out.pixel(12, 12))
+        bloom_halation_ok = bool(
+            rim_px.red() > 52
+            and rim_px.red() > rim_px.blue() + 10
+            and far_px.red() < 32
+        )
+
+        # (V6-5) Video Frosted-Glass Blur Aspect Backdrop + BGM Voice Auto-Ducking (sidechaincompress)
+        win.top_bar._switch_mode_ui("video")
+        vs.clear_timeline()
+        # Vertical 600x900 colorful manga poster rendered into 16:9 (640x360) with Frosted-Glass Blur Backdrop!
+        v_poster = QtGui.QImage(600, 900, QtGui.QImage.Format_RGB32)
+        v_poster.fill(QtGui.QColor("#228BE6"))
+        p_vp = QtGui.QPainter(v_poster)
+        p_vp.fillRect(40, 80, 520, 740, QtGui.QColor("#FF922B"))
+        p_vp.end()
+        c_poster = vs.engine.create_clip_from_qimage(v_poster, title="Vertical_Manga_Art", duration=1.4)
+        c_poster.motion = "zoom_in"
+        vs.add_clip(c_poster)
+        vs.cmb_res.setCurrentIndex(1)  # 1920x1080 (16:9)
+        vs.cmb_bg_fill.setCurrentIndex(1)  # Frosted-Glass Blur Backdrop
+        vs.chk_bgm_duck.setChecked(True)
+        vs.tabs.setCurrentIndex(3)  # Audio & Export tab
+        vs._sync_all_views()
+        win.toast_lbl.hide()
+        v6_vid_zh_png = os.path.join(verify_dir, "mr_v6_video_blur_duck_zh.png")
+        for _ in range(3):
+            QtWidgets.QApplication.processEvents()
+            QtCore.QThread.msleep(30)
+        win.grab().save(v6_vid_zh_png)
+
+        blur_mp4 = os.path.join(verify_dir, "_tmp_frosted_blur_16x9.mp4")
+        extra_tmp.append(blur_mp4)
+        blur_exp_ok = vs.engine.export_timeline(
+            [c_poster], blur_mp4, target_w=640, target_h=360, fps=24, bitrate="3M", bg_fill="blur"
+        )
+        wing_colored_ok = False
+        if blur_exp_ok and os.path.exists(blur_mp4):
+            efrm = vs.engine.extract_frame_qimage(blur_mp4, 0.4, max_w=640)
+            if not efrm.isNull():
+                w_col = QtGui.QColor.fromRgba(efrm.pixel(42, efrm.height() // 2))
+                # Left frosted sidebar wing (outside center vertical poster) must carry warm/blue blurred glow, NOT #10131A black!
+                wing_colored_ok = (max(w_col.red(), w_col.green(), w_col.blue()) > 55)
+
+        # Synthesize a real 1.8s talking-voice video clip + BGM and test sidechaincompress Auto-Ducking!
+        voice_wav = os.path.join(verify_dir, "_tmp_voice_burst.wav")
+        voice_mp4 = os.path.join(verify_dir, "_tmp_voice_clip.mp4")
+        duck_out_mp4 = os.path.join(verify_dir, "_tmp_ducked_master.mp4")
+        extra_tmp.extend([voice_wav, voice_mp4, duck_out_mp4])
+        sr_v = 22050
+        n_v = int(sr_v * 1.8)
+        vpcm = bytearray(n_v * 2)
+        for vi in range(n_v):
+            tv = vi / float(sr_v)
+            amp = 24000.0 if (0.45 <= tv <= 1.35) else 0.0
+            _struct.pack_into("<h", vpcm, vi * 2, int(amp * _math.sin(2.0 * _math.pi * 440.0 * tv)))
+        with _wave.open(voice_wav, "wb") as wfv:
+            wfv.setnchannels(1)
+            wfv.setsampwidth(2)
+            wfv.setframerate(sr_v)
+            wfv.writeframes(bytes(vpcm))
+        from .video_engine import CREATE_NO_WINDOW as _CNW, FFMPEG_BIN as _FFB
+        import subprocess as _subp
+        _subp.run(
+            [
+                _FFB, "-y", "-loop", "1", "-t", "1.8", "-i", drop_png,
+                "-i", voice_wav, "-vf", "scale=320:240,format=yuv420p",
+                "-c:v", "libopenh264", "-c:a", "aac", "-shortest", voice_mp4,
+            ],
+            capture_output=True, creationflags=_CNW, check=True,
+        )
+        v_voice_clip = vs.engine.probe_media(voice_mp4)
+        vs.add_clip(v_voice_clip)
+        duck_prev_wav = vs.engine.build_preview_audio_wav(
+            [v_voice_clip], bgm_path=bgm_wav, bgm_volume=0.85, bgm_auto_duck=True
+        )
+        if duck_prev_wav:
+            extra_tmp.append(duck_prev_wav)
+        duck_exp_ok = vs.engine.export_timeline(
+            [v_voice_clip], duck_out_mp4, target_w=320, target_h=240, fps=24,
+            bgm_path=bgm_wav, bgm_volume=0.85, bgm_auto_duck=True, bg_fill="blur",
+        )
+        vid_blur_and_duck_ok = bool(
+            blur_exp_ok
+            and wing_colored_ok
+            and duck_prev_wav
+            and os.path.exists(duck_prev_wav)
+            and os.path.getsize(duck_prev_wav) > 30000
+            and duck_exp_ok
+            and os.path.exists(duck_out_mp4)
+            and os.path.getsize(duck_out_mp4) > 4000
+        )
+
+        win.document.modified = False
+        rs.session.modified = False
+        vs.modified = False
+
         # Clean up temporary test media files automatically so zero test media clutter remains!
         rs.session.clear_image()
         for tmp_f in (out_mp4, out_gif, out_trim, bgm_wav, srt_path, mrv_path, mrp_test, ret_export_png, *extra_tmp):
@@ -3648,6 +3972,16 @@ def _run_automated_verify(win, splash, verify_dir):
                         os.path.exists(v5_draw_tx_zh_png)
                         and os.path.exists(v5_draw_tx_en_png)
                         and os.path.exists(v5_slicer_zh_png)
+                    ),
+                    "draw_magic_wand_and_expand_shrink_ok": wand_expand_shrink_ok,
+                    "draw_editable_vector_bubble_and_fonts_ok": editable_bubble_ok,
+                    "draw_ctrl_u_live_layer_hsl_colorize_ok": ctrl_u_hsl_ok,
+                    "retouch_c_bloom_and_halation_ok": bloom_halation_ok,
+                    "video_frosted_blur_backdrop_and_bgm_ducking_ok": vid_blur_and_duck_ok,
+                    "v6_pro_screenshots_saved": (
+                        os.path.exists(v6_draw_zh_png)
+                        and os.path.exists(v6_draw_en_png)
+                        and os.path.exists(v6_vid_zh_png)
                     ),
                 },
                 f,

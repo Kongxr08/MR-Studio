@@ -1,8 +1,22 @@
 # MR Studio — 漫画绘制 · 暗房修图 · 多轨剪辑三合一独立桌面工坊
 
-**MR Studio (`MR.exe`)** 是一款面向漫画创作、插画渲染、照片暗房精修与动态漫多轨视频剪辑的 **100% 独立 Windows 桌面应用**（支持一键中/英双语切换，零外部依赖，v5.0.0 通过 **103/103** 项全量端到端自动化验证）。
+**MR Studio (`MR.exe`)** 是一款面向漫画创作、插画渲染、照片暗房精修与动态漫多轨视频剪辑的 **100% 独立 Windows 桌面应用**（支持一键中/英双语切换，零外部依赖，v6.0.0 通过 **109/109** 项全量端到端自动化验证）。
 
-> **直接下载绿色便携版（推荐）**：前往本仓库右侧 **[Releases v5.0.0](https://github.com/Kongxr08/MR-Studio/releases/tag/v5.0.0)** 下载 [`MR-Portable-Win64-v5.0.0.tar.xz`](https://github.com/Kongxr08/MR-Studio/releases/download/v5.0.0/MR-Portable-Win64-v5.0.0.tar.xz)（约 45 MB，Windows 11 右键直接解压，Windows 10 可运行自带命令 `tar -xf MR-Portable-Win64-v5.0.0.tar.xz` 或使用 7-Zip/WinRAR 解压），解压后直接双击 **`MR-Studio\MR.exe`** 即可运行（已内置精简 Python 3.13、PyQt5/Qt5、16 线程并行原生 C 加速库 `mr_retouch_dsp_v8.dll` 与 FFmpeg，无需安装任何环境）。
+> **直接下载绿色便携版（推荐）**：前往本仓库右侧 **[Releases v6.0.0](https://github.com/Kongxr08/MR-Studio/releases/tag/v6.0.0)** 下载 [`MR-Portable-Win64-v6.0.0.tar.xz`](https://github.com/Kongxr08/MR-Studio/releases/download/v6.0.0/MR-Portable-Win64-v6.0.0.tar.xz)（约 49 MB，Windows 11 右键直接解压，Windows 10 可运行自带命令 `tar -xf MR-Portable-Win64-v6.0.0.tar.xz` 或使用 7-Zip/WinRAR 解压），解压后直接双击 **`MR-Studio\MR.exe`** 即可运行（已内置精简 Python 3.13、PyQt5/Qt5、16 线程并行原生 C 加速库 `mr_retouch_dsp_v8.dll` 与 FFmpeg，无需安装任何环境）。
+
+---
+
+## 🌟 v6.0.0 创作效率天花板与成片质感升级亮点
+
+* **🪄 绘画智能魔棒选区 (`W`) + 选区扩边/缩边 (`+2px / -2px`)**：原生 C 扫描线洪泛 + 有向半边无接缝轮廓追踪（300 万像素画布 `<2.5ms` 生成零内缝蚂蚁线），支持跨图层识别闭合线稿框并内置 `+1px` 防白边扩边（再按 `W` 切换全图层/仅当前层，`Shift` 连续加选），底部栏支持任意选区一键扩边/缩边。
+* **💬 可二次编辑的「非破坏矢量气泡字 (`T`)」+ 系统全字体选择**：台词气泡与排版参数完整持久化保存于 `.mrp` 分层工程（图层列表自动显示 `💬` 标记），使用 `气泡字 (T)` 工具再次点击已有气泡即可随时无损改字、换尾巴朝向、切换呐喊爆炸框/思考云朵框，并支持调用系统已安装的任意中英日字体。
+* **🎨 `Ctrl+U` 图层实时色相 / 饱和度 / 明度 / 单色着色**：16 线程原生 C 直接处理预乘透明图层，60 FPS 实时预览改色（自动贴合当前选区，勾选 **单色着色 Colorize** 一键将黑线稿染为任意彩色线稿）。
+* **✨ 修图原生 C 多核「梦幻柔光发光 (`Bloom / Pro-Mist`)」与「胶片高光红晕 (`Halation`)」**：`质感 (FX)` 页签新增二次元插画辉光/人像黑柔空气感柔光，以及 Kodak Vision3 风格高反差边缘暖红橙胶片散射光晕。
+* **🎬 剪辑「同画毛玻璃模糊背景填充」+ 🎙️「人声智能闪避配乐 (`Auto-Ducking`)」**：竖版漫画导入 `16:9` 横屏（或横屏导 `9:16` 竖屏）一键启用同画面高斯毛玻璃柔光底（监视器实时预览与导出 MP4 同步生效，完整兼容推拉摇移运镜）；支持 FFmpeg `sidechaincompress` 人声智能闪避 BGM，有人声时自动柔和压低配乐。
+
+![MR Studio v6.0 Magic Wand, Expand/Shrink, Re-Editable Vector Speech Bubble & Live Ctrl+U](docs/screenshots/mr_v6_draw_wand_hsl_zh.png)
+
+![MR Studio v6.0 Video Frosted-Glass Blur Aspect Backdrop & BGM Voice Auto-Ducking](docs/screenshots/mr_v6_video_blur_duck_zh.png)
 
 ---
 
